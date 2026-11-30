@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "taskId": "conduct_exit_interview",
+      "title": "Conduct exit interview",
+      "description": "Conduct an exit interview and record the employee's feedback.",
+      "ownerRole": "hr",
+      "dueOffsetDays": -3
+    },
+    {
+      "taskId": "confirm_knowledge_handover",
+      "title": "Confirm knowledge handover",
+      "description": "Verify that the employee has completed the required knowledge and work handover.",
+      "ownerRole": "hr",
+      "dueOffsetDays": -1
+    },
+    {
+      "taskId": "archive_employee_record",
+      "title": "Archive employee record",
+      "description": "Review and archive the employee's offboarding records.",
+      "ownerRole": "hr",
+      "dueOffsetDays": 1
+    },
+    {
+      "taskId": "collect_company_assets",
+      "title": "Collect company assets",
+      "description": "Collect company-owned devices, access cards, and other assigned assets.",
+      "ownerRole": "it",
+      "dueOffsetDays": 0
+    },
+    {
+      "taskId": "disable_user_accounts",
+      "title": "Disable user accounts",
+      "description": "Disable the employee's primary company accounts.",
+      "ownerRole": "it",
+      "dueOffsetDays": 0
+    },
+    {
+      "taskId": "revoke_system_access",
+      "title": "Revoke system access",
+      "description": "Remove the employee's access to internal applications and systems.",
+      "ownerRole": "it",
+      "dueOffsetDays": 0
+    },
+    {
+      "taskId": "calculate_final_payroll",
+      "title": "Calculate final payroll",
+      "description": "Review and calculate the employee's final salary and applicable payments.",
+      "ownerRole": "finance",
+      "dueOffsetDays": 3
+    },
+    {
+  "taskId": "settle_outstanding_expenses",
+  "title": "Settle outstanding expenses",
+  "description": "Review and settle outstanding employee business expenses.",
+  "ownerRole": "finance",
+  "dueOffsetDays": 3
+    }
+  ]
+}
