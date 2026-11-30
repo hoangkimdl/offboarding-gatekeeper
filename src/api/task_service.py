@@ -6,6 +6,8 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .audit_service import build_audit_item
+
 VN_TZ = timezone(timedelta(hours=7))
 UTC = timezone.utc
 
@@ -18,6 +20,51 @@ REQUIRED_FIELDS = {
     "ownerRole",
     "dueOffsetDays",
 }
+
+class TaskNotFoundError(Exception):
+    """Raised when a task does not exist."""
+
+
+class TaskForbiddenError(Exception):
+    """Raised when the actor cannot complete this task."""
+
+
+class TaskConflictError(Exception):
+    """Raised when the task cannot be completed in its current state."""
+
+def _authorize_task_owner(
+    *,
+    owner_role: str,
+    actor_roles: set[str] | frozenset[str] | list[str] | tuple[str, ...],
+) -> str:
+    """Ensure that the actor belongs to the task's owner role."""
+
+    if not isinstance(owner_role, str):
+        raise ValueError("owner_role must be a string.")
+
+    owner_role = owner_role.strip().lower()
+
+    if owner_role not in ALLOWED_ROLES:
+        raise ValueError("Task has an invalid ownerRole.")
+
+    if isinstance(actor_roles, str):
+        actor_roles = {actor_roles}
+
+    if not isinstance(actor_roles, (set, frozenset, list, tuple)):
+        raise ValueError("actor_roles must be a collection of roles.")
+
+    normalized_roles = {
+        role.strip().lower()
+        for role in actor_roles
+        if isinstance(role, str) and role.strip()
+    }
+
+    if owner_role not in normalized_roles:
+        raise TaskForbiddenError(
+            "You are not authorized to complete this task."
+        )
+
+    return owner_role
 
 
 def validate_task_definitions(
