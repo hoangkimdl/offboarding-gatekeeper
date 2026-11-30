@@ -5,6 +5,7 @@ from datetime import date, datetime, timezone
 from typing import Any
 from uuid import uuid4
 
+from .audit_service import build_audit_item
 from .task_service import (
     build_task_items,
     validate_task_definitions,
@@ -70,7 +71,9 @@ def _to_utc_string(value: datetime) -> str:
         or value.tzinfo is None
         or value.utcoffset() is None
     ):
-        raise ValueError("Datetime must include timezone information.")
+        raise ValueError(
+            "Datetime must include timezone information."
+        )
 
     return (
         value.astimezone(timezone.utc)
@@ -102,15 +105,19 @@ def build_departure_records(
     employee_id = _require_text(
         employee_id, "employee_id", 64
     )
+
     employee_name = _require_text(
         employee_name, "employee_name", 150
     )
+
     department = _require_text(
         department, "department", 100
     )
+
     actor_sub = _require_text(
         actor_sub, "actor_sub", 128
     )
+
     actor_role = _require_text(
         actor_role, "actor_role", 32
     ).lower()
@@ -171,23 +178,18 @@ def build_departure_records(
     if job_title is not None:
         departure_item["jobTitle"] = job_title
 
-    audit_id = uuid4().hex
-
-    audit_item = {
-        "PK": f"DEP#{departure_id}",
-        "SK": f"AUDIT#{created_at_text}#{audit_id}",
-        "entityType": "AUDIT",
-        "departureId": departure_id,
-        "auditId": audit_id,
-        "action": "DEPARTURE_CREATED",
-        "actorSub": actor_sub,
-        "actorRole": actor_role,
-        "timestamp": created_at_text,
-        "details": {
+    # Build the initial audit record using the shared Audit Service.
+    audit_item = build_audit_item(
+        departure_id=departure_id,
+        action="DEPARTURE_CREATED",
+        actor_sub=actor_sub,
+        actor_role=actor_role,
+        timestamp=created_at,
+        details={
             "totalTasks": total_tasks,
             "initialOpenCount": total_tasks,
         },
-    }
+    )
 
     return {
         "departure": departure_item,
