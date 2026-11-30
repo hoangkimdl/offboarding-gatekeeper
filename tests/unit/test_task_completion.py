@@ -9,6 +9,7 @@ from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from src.api.task_service import (
     TaskConflictError,
     complete_task,
+    waive_task,
     TaskForbiddenError,
     TaskNotFoundError,
     _authorize_task_owner,
@@ -352,6 +353,239 @@ class TestCompleteTask(unittest.TestCase):
 
         with self.assertRaises(TaskConflictError):
             self.call_complete_task()
+
+class TestWaiveTask(unittest.TestCase):
+
+    def setUp(self):
+        serializer = TypeSerializer()
+
+        self.task = {
+            "PK": "DEP#DEP-TEST-001",
+            "SK": "TASK#collect_company_assets",
+            "entityType": "TASK",
+            "departureId": "DEP-TEST-001",
+            "taskId": "collect_company_assets",
+            "ownerRole": "it",
+            "status": "OPEN",
+        }
+
+        self.serialized_task = {
+            key: serializer.serialize(value)
+            for key, value in self.task.items()
+        }
+
+        self.client = Mock()
+        self.client.get_item.return_value = {
+            "Item": self.serialized_task
+        }
+
+        self.now = datetime(
+            2026, 12, 1, 2, 0,
+            tzinfo=timezone.utc,
+        )
+
+    def call_waive_task(self, actor_roles=None, reason="Employee is exempted."):
+        if actor_roles is None:
+            actor_roles = {"hr"}
+
+        return waive_task(
+            dynamodb_client=self.client,
+            table_name="OffboardingWorkflow",
+            departure_id="DEP-TEST-001",
+            task_id="collect_company_assets",
+            actor_sub="user-hr-001",
+            actor_roles=actor_roles,
+            reason=reason,
+            now=self.now,
+        )
+
+    def test_waives_task_successfully(self):
+        result = self.call_waive_task()
+
+        self.assertEqual(
+            result["departureId"],
+            "DEP-TEST-001",
+        )
+        self.assertEqual(
+            result["taskId"],
+            "collect_company_assets",
+        )
+        self.assertEqual(result["status"], "WAIVED")
+        self.assertEqual(result["waivedByRole"], "hr")
+        self.assertEqual(
+            result["waiverReason"],
+            "Employee is exempted.",
+        )
+        self.assertEqual(
+            result["waivedAt"],
+            "2026-12-01T02:00:00Z",
+        )
+
+        self.client.transact_write_items.assert_called_once()
+
+    def test_allows_hr_with_multiple_roles(self):
+        result = self.call_waive_task(
+            actor_roles={"hr", "it"},
+        )
+
+        self.assertEqual(result["status"], "WAIVED")
+        self.assertEqual(result["waivedByRole"], "hr")
+
+    def test_rejects_non_hr_without_transaction(self):
+        with self.assertRaises(TaskForbiddenError):
+            self.call_waive_task({"it"})
+
+        self.client.get_item.assert_not_called()
+        self.client.transact_write_items.assert_not_called()
+
+    def test_rejects_empty_reason(self):
+        with self.assertRaises(ValueError):
+            self.call_waive_task(reason="   ")
+
+        self.client.get_item.assert_not_called()
+        self.client.transact_write_items.assert_not_called()
+
+    def test_rejects_reason_exceeding_maximum_length(self):
+        with self.assertRaises(ValueError):
+            self.call_waive_task(reason="A" * 501)
+
+        self.client.get_item.assert_not_called()
+        self.client.transact_write_items.assert_not_called()
+
+    def test_builds_three_transaction_operations(self):
+        self.call_waive_task()
+
+        operations = (
+            self.client.transact_write_items.call_args.kwargs[
+                "TransactItems"
+            ]
+        )
+
+        self.assertEqual(len(operations), 3)
+        self.assertIn("Update", operations[0])
+        self.assertIn("Update", operations[1])
+        self.assertIn("Put", operations[2])
+
+    def test_task_update_changes_status_and_removes_gsi(self):
+        self.call_waive_task()
+
+        operations = (
+            self.client.transact_write_items.call_args.kwargs[
+                "TransactItems"
+            ]
+        )
+
+        task_update = operations[0]["Update"]
+
+        self.assertIn(
+            "#status = :open",
+            task_update["ConditionExpression"],
+        )
+
+        self.assertIn(
+            "REMOVE #gsi1pk, #gsi1sk",
+            task_update["UpdateExpression"],
+        )
+
+        values = task_update["ExpressionAttributeValues"]
+
+        self.assertEqual(values[":waived"], {"S": "WAIVED"})
+        self.assertEqual(
+            values[":reason"],
+            {"S": "Employee is exempted."},
+        )
+
+    def test_meta_update_decrements_open_count(self):
+        self.call_waive_task()
+
+        operations = (
+            self.client.transact_write_items.call_args.kwargs[
+                "TransactItems"
+            ]
+        )
+
+        meta_update = operations[1]["Update"]
+
+        self.assertIn(
+            "#openCount > :zero",
+            meta_update["ConditionExpression"],
+        )
+
+        self.assertEqual(
+            meta_update["ExpressionAttributeValues"][":decrement"],
+            {"N": "-1"},
+        )
+
+    def test_creates_task_waived_audit_record(self):
+        result = self.call_waive_task()
+
+        operations = (
+            self.client.transact_write_items.call_args.kwargs[
+                "TransactItems"
+            ]
+        )
+
+        raw_audit = operations[2]["Put"]["Item"]
+
+        deserializer = TypeDeserializer()
+
+        audit = {
+            key: deserializer.deserialize(value)
+            for key, value in raw_audit.items()
+        }
+
+        self.assertEqual(audit["action"], "TASK_WAIVED")
+        self.assertEqual(audit["actorSub"], "user-hr-001")
+        self.assertEqual(audit["actorRole"], "hr")
+        self.assertEqual(
+            audit["details"]["taskId"],
+            "collect_company_assets",
+        )
+        self.assertEqual(
+            audit["details"]["reason"],
+            "Employee is exempted.",
+        )
+        self.assertEqual(audit["auditId"], result["auditId"])
+
+    def test_handles_task_concurrency_conflict(self):
+        self.client.transact_write_items.side_effect = (
+            FakeTransactionError([
+                "ConditionalCheckFailed",
+                "None",
+                "None",
+            ])
+        )
+
+        with self.assertRaises(TaskConflictError):
+            self.call_waive_task()
+
+    def test_handles_meta_condition_conflict(self):
+        self.client.transact_write_items.side_effect = (
+            FakeTransactionError([
+                "None",
+                "ConditionalCheckFailed",
+                "None",
+            ])
+        )
+
+        with self.assertRaises(TaskConflictError):
+            self.call_waive_task()
+
+    def test_rejects_task_that_is_not_open(self):
+        self.task["status"] = "DONE"
+
+        serializer = TypeSerializer()
+        self.client.get_item.return_value = {
+            "Item": {
+                key: serializer.serialize(value)
+                for key, value in self.task.items()
+            }
+        }
+
+        with self.assertRaises(TaskConflictError):
+            self.call_waive_task()
+
+        self.client.transact_write_items.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

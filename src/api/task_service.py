@@ -505,3 +505,248 @@ def complete_task(
         "completedByRole": actor_role,
         "auditId": audit_item["auditId"],
     }
+
+def waive_task(
+    *,
+    dynamodb_client: Any,
+    table_name: str,
+    departure_id: str,
+    task_id: str,
+    actor_sub: str,
+    actor_roles: set[str] | frozenset[str] | list[str] | tuple[str, ...],
+    reason: str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Waive one OPEN task by HR using an atomic DynamoDB transaction.
+
+    The transaction:
+    1. Updates the TASK record to WAIVED.
+    2. Decrements META.openCount.
+    3. Creates an append-only AUDIT record.
+
+    Only HR can waive a task, and a reason is mandatory.
+    """
+
+    for value, field_name in (
+        (table_name, "table_name"),
+        (departure_id, "departure_id"),
+        (task_id, "task_id"),
+        (actor_sub, "actor_sub"),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field_name} must not be empty.")
+
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("reason must not be empty.")
+
+    table_name = table_name.strip()
+    departure_id = departure_id.strip()
+    task_id = task_id.strip()
+    actor_sub = actor_sub.strip()
+    reason = reason.strip()
+
+    if len(table_name) > 255:
+        raise ValueError("table_name is too long.")
+
+    if len(departure_id) > 36:
+        raise ValueError("departure_id is too long.")
+
+    if len(task_id) > 64:
+        raise ValueError("task_id is too long.")
+
+    if len(actor_sub) > 128:
+        raise ValueError("actor_sub is too long.")
+
+    if len(reason) > 500:
+        raise ValueError("reason must not exceed 500 characters.")
+
+    # Normalize actor roles and enforce HR-only authorization.
+    if isinstance(actor_roles, str):
+        role_values = [actor_roles]
+    elif isinstance(actor_roles, (set, frozenset, list, tuple)):
+        role_values = actor_roles
+    else:
+        raise ValueError("actor_roles must be a collection of role names.")
+
+    normalized_roles = {
+        role.strip().lower()
+        for role in role_values
+        if isinstance(role, str) and role.strip()
+    }
+
+    if "hr" not in normalized_roles:
+        raise TaskForbiddenError(
+            "Only HR users can waive tasks."
+        )
+
+    waived_at = now or datetime.now(timezone.utc)
+
+    if (
+        not isinstance(waived_at, datetime)
+        or waived_at.tzinfo is None
+        or waived_at.utcoffset() is None
+    ):
+        raise ValueError(
+            "now must be a timezone-aware datetime."
+        )
+
+    # Read the task and verify that it is still OPEN.
+    try:
+        get_task_for_completion(
+            dynamodb_client=dynamodb_client,
+            table_name=table_name,
+            departure_id=departure_id,
+            task_id=task_id,
+        )
+    except TaskConflictError as exc:
+        raise TaskConflictError(
+            "Only OPEN tasks can be waived."
+        ) from exc
+
+    waived_at_text = _to_utc_string(waived_at)
+
+    # Build an append-only audit record.
+    audit_item = build_audit_item(
+        departure_id=departure_id,
+        action="TASK_WAIVED",
+        actor_sub=actor_sub,
+        actor_role="hr",
+        timestamp=waived_at,
+        details={
+            "taskId": task_id,
+            "previousStatus": "OPEN",
+            "newStatus": "WAIVED",
+            "reason": reason,
+        },
+    )
+
+    partition_key = f"DEP#{departure_id}"
+
+    transact_items = [
+        {
+            "Update": {
+                "TableName": table_name,
+                "Key": {
+                    "PK": {"S": partition_key},
+                    "SK": {"S": f"TASK#{task_id}"},
+                },
+                "UpdateExpression": (
+                    "SET #status = :waived, "
+                    "#updatedAt = :waived_at, "
+                    "#waivedAt = :waived_at, "
+                    "#waivedBySub = :actor_sub, "
+                    "#waivedByRole = :actor_role, "
+                    "#waiverReason = :reason "
+                    "REMOVE #gsi1pk, #gsi1sk"
+                ),
+                "ConditionExpression": "#status = :open",
+                "ExpressionAttributeNames": {
+                    "#status": "status",
+                    "#updatedAt": "updatedAt",
+                    "#waivedAt": "waivedAt",
+                    "#waivedBySub": "waivedBySub",
+                    "#waivedByRole": "waivedByRole",
+                    "#waiverReason": "waiverReason",
+                    "#gsi1pk": "gsi1pk",
+                    "#gsi1sk": "gsi1sk",
+                },
+                "ExpressionAttributeValues": {
+                    ":open": {"S": "OPEN"},
+                    ":waived": {"S": "WAIVED"},
+                    ":waived_at": {"S": waived_at_text},
+                    ":actor_sub": {"S": actor_sub},
+                    ":actor_role": {"S": "hr"},
+                    ":reason": {"S": reason},
+                },
+            }
+        },
+        {
+            "Update": {
+                "TableName": table_name,
+                "Key": {
+                    "PK": {"S": partition_key},
+                    "SK": {"S": "META"},
+                },
+                "UpdateExpression": (
+                    "SET #updatedAt = :waived_at "
+                    "ADD #openCount :decrement"
+                ),
+                "ConditionExpression": (
+                    "attribute_exists(#pk) "
+                    "AND #openCount > :zero"
+                ),
+                "ExpressionAttributeNames": {
+                    "#pk": "PK",
+                    "#openCount": "openCount",
+                    "#updatedAt": "updatedAt",
+                },
+                "ExpressionAttributeValues": {
+                    ":waived_at": {"S": waived_at_text},
+                    ":decrement": {"N": "-1"},
+                    ":zero": {"N": "0"},
+                },
+            }
+        },
+        {
+            "Put": {
+                "TableName": table_name,
+                "Item": _serialize_dynamodb_item(audit_item),
+                "ConditionExpression": (
+                    "attribute_not_exists(#pk) "
+                    "AND attribute_not_exists(#sk)"
+                ),
+                "ExpressionAttributeNames": {
+                    "#pk": "PK",
+                    "#sk": "SK",
+                },
+            }
+        },
+    ]
+
+    try:
+        dynamodb_client.transact_write_items(
+            TransactItems=transact_items,
+            ClientRequestToken=str(uuid4()),
+            ReturnConsumedCapacity="TOTAL",
+        )
+
+    except Exception as exc:
+        response = getattr(exc, "response", {}) or {}
+        error_code = response.get("Error", {}).get("Code")
+
+        if error_code == "TransactionCanceledException":
+            reasons = response.get("CancellationReasons", []) or []
+
+            # Operation 0: task update.
+            if (
+                len(reasons) > 0
+                and reasons[0].get("Code") == "ConditionalCheckFailed"
+            ):
+                raise TaskConflictError(
+                    "The task was changed by another request "
+                    "or is no longer OPEN."
+                ) from exc
+
+            # Operation 1: META update.
+            if (
+                len(reasons) > 1
+                and reasons[1].get("Code") == "ConditionalCheckFailed"
+            ):
+                raise TaskConflictError(
+                    "The departure record is missing "
+                    "or has no remaining open tasks."
+                ) from exc
+
+        raise
+
+    return {
+        "departureId": departure_id,
+        "taskId": task_id,
+        "status": "WAIVED",
+        "waivedAt": waived_at_text,
+        "waivedBySub": actor_sub,
+        "waivedByRole": "hr",
+        "waiverReason": reason,
+        "auditId": audit_item["auditId"],
+    }
