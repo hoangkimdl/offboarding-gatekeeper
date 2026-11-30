@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from datetime import date, datetime, timezone
 from typing import Any
 from uuid import uuid4
@@ -15,6 +16,8 @@ from .task_service import (
 class DepartureConflictError(Exception):
     """Raised when a departure record already exists."""
 
+class DepartureNotFoundError(Exception):
+    """Raised when a departure record does not exist."""
 
 def _require_text(
     value: Any,
@@ -357,4 +360,143 @@ def create_departure(
             item["taskId"] for item in records["tasks"]
         ],
         "auditId": records["audit"]["auditId"],
+    }
+
+
+
+def _convert_decimal_values(value: Any) -> Any:
+    """Convert DynamoDB Decimal values into JSON-compatible numbers."""
+
+    if isinstance(value, Decimal):
+        if value == value.to_integral_value():
+            return int(value)
+        return float(value)
+
+    if isinstance(value, dict):
+        return {
+            key: _convert_decimal_values(item)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, list):
+        return [
+            _convert_decimal_values(item)
+            for item in value
+        ]
+
+    return value
+
+
+def _deserialize_item(item: dict[str, Any]) -> dict[str, Any]:
+    """Convert DynamoDB AttributeValue format into Python values."""
+
+    try:
+        from boto3.dynamodb.types import TypeDeserializer
+    except ImportError as exc:
+        raise RuntimeError(
+            "boto3 is required to read records from DynamoDB. "
+            "Install it using: python -m pip install boto3"
+        ) from exc
+
+    deserializer = TypeDeserializer()
+
+    native_item = {
+        key: deserializer.deserialize(value)
+        for key, value in item.items()
+    }
+
+    return _convert_decimal_values(native_item)
+
+
+def get_departure(
+    *,
+    dynamodb_client: Any,
+    table_name: str,
+    departure_id: str,
+) -> dict[str, Any]:
+    """
+    Read one departure META record and its TASK records.
+
+    Uses strongly consistent reads against the base DynamoDB table.
+    Audit records are not included in this response.
+    """
+
+    table_name = _require_text(
+        table_name,
+        "table_name",
+        255,
+    )
+
+    departure_id = _require_text(
+        departure_id,
+        "departure_id",
+        36,
+    )
+
+    partition_key = f"DEP#{departure_id}"
+
+    # Read the META record.
+    meta_response = dynamodb_client.get_item(
+        TableName=table_name,
+        Key={
+            "PK": {"S": partition_key},
+            "SK": {"S": "META"},
+        },
+        ConsistentRead=True,
+    )
+
+    raw_meta = meta_response.get("Item")
+
+    if not raw_meta:
+        raise DepartureNotFoundError(
+            f"Departure not found: {departure_id}"
+        )
+
+    departure = _deserialize_item(raw_meta)
+
+    # Read TASK records only. Do not query the growing AUDIT history.
+    tasks: list[dict[str, Any]] = []
+    exclusive_start_key = None
+
+    while True:
+        query_params = {
+            "TableName": table_name,
+            "KeyConditionExpression": (
+                "#pk = :pk AND begins_with(#sk, :task_prefix)"
+            ),
+            "ExpressionAttributeNames": {
+                "#pk": "PK",
+                "#sk": "SK",
+            },
+            "ExpressionAttributeValues": {
+                ":pk": {"S": partition_key},
+                ":task_prefix": {"S": "TASK#"},
+            },
+            "ConsistentRead": True,
+        }
+
+        if exclusive_start_key:
+            query_params["ExclusiveStartKey"] = exclusive_start_key
+
+        response = dynamodb_client.query(**query_params)
+
+        for raw_task in response.get("Items", []):
+            tasks.append(_deserialize_item(raw_task))
+
+        exclusive_start_key = response.get("LastEvaluatedKey")
+
+        if not exclusive_start_key:
+            break
+
+    # Return tasks in due-date order.
+    tasks.sort(
+        key=lambda task: (
+            task.get("dueAt", ""),
+            task.get("taskId", ""),
+        )
+    )
+
+    return {
+        "departure": departure,
+        "tasks": tasks,
     }
