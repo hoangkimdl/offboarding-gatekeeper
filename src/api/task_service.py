@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+from uuid import uuid4
 import json
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -214,3 +215,293 @@ def build_task_items(
         items.append(item)
 
     return items
+
+def get_task_for_completion(
+    *,
+    dynamodb_client: Any,
+    table_name: str,
+    departure_id: str,
+    task_id: str,
+) -> dict[str, Any]:
+    """Read a task consistently before attempting completion."""
+
+    for value, field_name in (
+        (table_name, "table_name"),
+        (departure_id, "departure_id"),
+        (task_id, "task_id"),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field_name} must not be empty.")
+
+    try:
+        from boto3.dynamodb.types import TypeDeserializer
+    except ImportError as exc:
+        raise RuntimeError(
+            "boto3 is required to read tasks from DynamoDB."
+        ) from exc
+
+    response = dynamodb_client.get_item(
+        TableName=table_name.strip(),
+        Key={
+            "PK": {"S": f"DEP#{departure_id.strip()}"},
+            "SK": {"S": f"TASK#{task_id.strip()}"},
+        },
+        ConsistentRead=True,
+    )
+
+    raw_item = response.get("Item")
+
+    if not raw_item:
+        raise TaskNotFoundError(
+            f"Task not found: {task_id}"
+        )
+
+    deserializer = TypeDeserializer()
+
+    task = {
+        key: deserializer.deserialize(value)
+        for key, value in raw_item.items()
+    }
+
+    if task.get("status") != "OPEN":
+        raise TaskConflictError(
+            "Only OPEN tasks can be completed."
+        )
+
+    return task
+
+def _serialize_dynamodb_item(
+    item: dict[str, Any],
+) -> dict[str, Any]:
+    """Convert a Python dictionary to DynamoDB AttributeValue format."""
+
+    try:
+        from boto3.dynamodb.types import TypeSerializer
+    except ImportError as exc:
+        raise RuntimeError(
+            "boto3 is required to write records to DynamoDB."
+        ) from exc
+
+    serializer = TypeSerializer()
+
+    return {
+        key: serializer.serialize(value)
+        for key, value in item.items()
+    }
+
+def complete_task(
+    *,
+    dynamodb_client: Any,
+    table_name: str,
+    departure_id: str,
+    task_id: str,
+    actor_sub: str,
+    actor_roles: set[str] | frozenset[str] | list[str] | tuple[str, ...],
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Complete one OPEN task using an atomic DynamoDB transaction.
+
+    The transaction:
+    1. Updates the TASK record.
+    2. Decrements META.openCount.
+    3. Creates an append-only AUDIT record.
+    """
+
+    for value, field_name in (
+        (table_name, "table_name"),
+        (departure_id, "departure_id"),
+        (task_id, "task_id"),
+        (actor_sub, "actor_sub"),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field_name} must not be empty.")
+
+    table_name = table_name.strip()
+    departure_id = departure_id.strip()
+    task_id = task_id.strip()
+    actor_sub = actor_sub.strip()
+
+    if len(table_name) > 255:
+        raise ValueError("table_name is too long.")
+
+    if len(departure_id) > 36:
+        raise ValueError("departure_id is too long.")
+
+    if len(task_id) > 64:
+        raise ValueError("task_id is too long.")
+
+    if len(actor_sub) > 128:
+        raise ValueError("actor_sub is too long.")
+
+    completed_at = now or datetime.now(timezone.utc)
+
+    if (
+        not isinstance(completed_at, datetime)
+        or completed_at.tzinfo is None
+        or completed_at.utcoffset() is None
+    ):
+        raise ValueError(
+            "now must be a timezone-aware datetime."
+        )
+
+    # Read the task and verify that it is still OPEN.
+    task = get_task_for_completion(
+        dynamodb_client=dynamodb_client,
+        table_name=table_name,
+        departure_id=departure_id,
+        task_id=task_id,
+    )
+
+    # Only the task's owner role can complete it.
+    actor_role = _authorize_task_owner(
+        owner_role=task["ownerRole"],
+        actor_roles=actor_roles,
+    )
+
+    completed_at_text = _to_utc_string(completed_at)
+
+    # Build an append-only audit record.
+    audit_item = build_audit_item(
+        departure_id=departure_id,
+        action="TASK_COMPLETED",
+        actor_sub=actor_sub,
+        actor_role=actor_role,
+        timestamp=completed_at,
+        details={
+            "taskId": task_id,
+            "previousStatus": "OPEN",
+            "newStatus": "DONE",
+        },
+    )
+
+    partition_key = f"DEP#{departure_id}"
+
+    transact_items = [
+        {
+            "Update": {
+                "TableName": table_name,
+                "Key": {
+                    "PK": {"S": partition_key},
+                    "SK": {"S": f"TASK#{task_id}"},
+                },
+                "UpdateExpression": (
+                    "SET #status = :done, "
+                    "#updatedAt = :completed_at, "
+                    "#completedAt = :completed_at, "
+                    "#completedBySub = :actor_sub, "
+                    "#completedByRole = :actor_role "
+                    "REMOVE #gsi1pk, #gsi1sk"
+                ),
+                "ConditionExpression": (
+                    "#status = :open "
+                    "AND #ownerRole = :owner_role"
+                ),
+                "ExpressionAttributeNames": {
+                    "#status": "status",
+                    "#updatedAt": "updatedAt",
+                    "#completedAt": "completedAt",
+                    "#completedBySub": "completedBySub",
+                    "#completedByRole": "completedByRole",
+                    "#ownerRole": "ownerRole",
+                    "#gsi1pk": "gsi1pk",
+                    "#gsi1sk": "gsi1sk",
+                },
+                "ExpressionAttributeValues": {
+                    ":open": {"S": "OPEN"},
+                    ":done": {"S": "DONE"},
+                    ":completed_at": {"S": completed_at_text},
+                    ":actor_sub": {"S": actor_sub},
+                    ":actor_role": {"S": actor_role},
+                    ":owner_role": {"S": actor_role},
+                },
+            }
+        },
+        {
+            "Update": {
+                "TableName": table_name,
+                "Key": {
+                    "PK": {"S": partition_key},
+                    "SK": {"S": "META"},
+                },
+                "UpdateExpression": (
+                    "SET #updatedAt = :completed_at "
+                    "ADD #openCount :decrement"
+                ),
+                "ConditionExpression": (
+                    "attribute_exists(#pk) "
+                    "AND #openCount > :zero"
+                ),
+                "ExpressionAttributeNames": {
+                    "#pk": "PK",
+                    "#openCount": "openCount",
+                    "#updatedAt": "updatedAt",
+                },
+                "ExpressionAttributeValues": {
+                    ":completed_at": {"S": completed_at_text},
+                    ":decrement": {"N": "-1"},
+                    ":zero": {"N": "0"},
+                },
+            }
+        },
+        {
+            "Put": {
+                "TableName": table_name,
+                "Item": _serialize_dynamodb_item(audit_item),
+                "ConditionExpression": (
+                    "attribute_not_exists(#pk) "
+                    "AND attribute_not_exists(#sk)"
+                ),
+                "ExpressionAttributeNames": {
+                    "#pk": "PK",
+                    "#sk": "SK",
+                },
+            }
+        },
+    ]
+
+    try:
+        dynamodb_client.transact_write_items(
+            TransactItems=transact_items,
+            ClientRequestToken=str(uuid4()),
+            ReturnConsumedCapacity="TOTAL",
+        )
+
+    except Exception as exc:
+        response = getattr(exc, "response", {}) or {}
+        error_code = response.get("Error", {}).get("Code")
+
+        if error_code == "TransactionCanceledException":
+            reasons = response.get("CancellationReasons", []) or []
+
+            # Operation 0: task update.
+            if (
+                len(reasons) > 0
+                and reasons[0].get("Code") == "ConditionalCheckFailed"
+            ):
+                raise TaskConflictError(
+                    "The task was changed by another request "
+                    "or is no longer OPEN."
+                ) from exc
+
+            # Operation 1: META update.
+            if (
+                len(reasons) > 1
+                and reasons[1].get("Code") == "ConditionalCheckFailed"
+            ):
+                raise TaskConflictError(
+                    "The departure record is missing "
+                    "or has no remaining open tasks."
+                ) from exc
+
+        raise
+
+    return {
+        "departureId": departure_id,
+        "taskId": task_id,
+        "status": "DONE",
+        "completedAt": completed_at_text,
+        "completedBySub": actor_sub,
+        "completedByRole": actor_role,
+        "auditId": audit_item["auditId"],
+    }

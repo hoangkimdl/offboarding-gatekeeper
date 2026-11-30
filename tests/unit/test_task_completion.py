@@ -1,8 +1,18 @@
 import unittest
 
+from unittest.mock import Mock
+
+from datetime import datetime, timezone
+
+from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
+
 from src.api.task_service import (
+    TaskConflictError,
+    complete_task,
     TaskForbiddenError,
+    TaskNotFoundError,
     _authorize_task_owner,
+    get_task_for_completion,
 )
 
 
@@ -64,6 +74,284 @@ class TestTaskCompletionAuthorization(unittest.TestCase):
                 actor_roles=123,
             )
 
+class TestGetTaskForCompletion(unittest.TestCase):
+
+    def setUp(self):
+        serializer = TypeSerializer()
+
+        self.task = {
+            "PK": "DEP#DEP-TEST-001",
+            "SK": "TASK#collect_company_assets",
+            "entityType": "TASK",
+            "departureId": "DEP-TEST-001",
+            "taskId": "collect_company_assets",
+            "ownerRole": "it",
+            "status": "OPEN",
+            "title": "Collect company assets",
+        }
+
+        self.serialized_task = {
+            key: serializer.serialize(value)
+            for key, value in self.task.items()
+        }
+
+        self.client = Mock()
+        self.client.get_item.return_value = {
+            "Item": self.serialized_task
+        }
+
+    def test_reads_task_with_strong_consistency(self):
+        result = get_task_for_completion(
+            dynamodb_client=self.client,
+            table_name="OffboardingWorkflow",
+            departure_id="DEP-TEST-001",
+            task_id="collect_company_assets",
+        )
+
+        self.assertEqual(result["taskId"], "collect_company_assets")
+        self.assertEqual(result["status"], "OPEN")
+        self.assertEqual(result["ownerRole"], "it")
+
+        self.client.get_item.assert_called_once_with(
+            TableName="OffboardingWorkflow",
+            Key={
+                "PK": {"S": "DEP#DEP-TEST-001"},
+                "SK": {"S": "TASK#collect_company_assets"},
+            },
+            ConsistentRead=True,
+        )
+
+    def test_raises_when_task_does_not_exist(self):
+        self.client.get_item.return_value = {}
+
+        with self.assertRaises(TaskNotFoundError):
+            get_task_for_completion(
+                dynamodb_client=self.client,
+                table_name="OffboardingWorkflow",
+                departure_id="DEP-TEST-001",
+                task_id="unknown_task",
+            )
+
+    def test_rejects_task_that_is_not_open(self):
+        self.task["status"] = "DONE"
+
+        serializer = TypeSerializer()
+        self.client.get_item.return_value = {
+            "Item": {
+                key: serializer.serialize(value)
+                for key, value in self.task.items()
+            }
+        }
+
+        with self.assertRaises(TaskConflictError):
+            get_task_for_completion(
+                dynamodb_client=self.client,
+                table_name="OffboardingWorkflow",
+                departure_id="DEP-TEST-001",
+                task_id="collect_company_assets",
+            )
+
+    def test_rejects_empty_task_id(self):
+        with self.assertRaises(ValueError):
+            get_task_for_completion(
+                dynamodb_client=self.client,
+                table_name="OffboardingWorkflow",
+                departure_id="DEP-TEST-001",
+                task_id=" ",
+            )
+
+        self.client.get_item.assert_not_called()
+
+class FakeTransactionError(Exception):
+
+    def __init__(self, cancellation_codes):
+        super().__init__("Transaction cancelled.")
+        self.response = {
+            "Error": {
+                "Code": "TransactionCanceledException"
+            },
+            "CancellationReasons": [
+                {"Code": code}
+                for code in cancellation_codes
+            ],
+        }
+
+
+class TestCompleteTask(unittest.TestCase):
+
+    def setUp(self):
+        serializer = TypeSerializer()
+
+        self.task = {
+            "PK": "DEP#DEP-TEST-001",
+            "SK": "TASK#collect_company_assets",
+            "entityType": "TASK",
+            "departureId": "DEP-TEST-001",
+            "taskId": "collect_company_assets",
+            "ownerRole": "it",
+            "status": "OPEN",
+        }
+
+        self.serialized_task = {
+            key: serializer.serialize(value)
+            for key, value in self.task.items()
+        }
+
+        self.client = Mock()
+        self.client.get_item.return_value = {
+            "Item": self.serialized_task
+        }
+
+        self.now = datetime(
+            2026, 12, 1, 2, 0,
+            tzinfo=timezone.utc,
+        )
+
+    def call_complete_task(self, actor_roles=None):
+        if actor_roles is None:
+            actor_roles = {"it"}
+
+        return complete_task(
+            dynamodb_client=self.client,
+            table_name="OffboardingWorkflow",
+            departure_id="DEP-TEST-001",
+            task_id="collect_company_assets",
+            actor_sub="user-test-001",
+            actor_roles=actor_roles,
+            now=self.now,
+        )
+
+    def test_completes_task_successfully(self):
+        result = self.call_complete_task()
+
+        self.assertEqual(result["taskId"], "collect_company_assets")
+        self.assertEqual(result["status"], "DONE")
+        self.assertEqual(result["completedByRole"], "it")
+        self.assertEqual(
+            result["completedAt"],
+            "2026-12-01T02:00:00Z",
+        )
+
+        self.client.transact_write_items.assert_called_once()
+
+    def test_builds_three_transaction_operations(self):
+        self.call_complete_task()
+
+        call_kwargs = (
+            self.client.transact_write_items.call_args.kwargs
+        )
+
+        operations = call_kwargs["TransactItems"]
+
+        self.assertEqual(len(operations), 3)
+
+        self.assertIn("Update", operations[0])
+        self.assertIn("Update", operations[1])
+        self.assertIn("Put", operations[2])
+
+    def test_task_update_changes_status_and_removes_gsi(self):
+        self.call_complete_task()
+
+        operations = (
+            self.client.transact_write_items.call_args.kwargs[
+                "TransactItems"
+            ]
+        )
+
+        task_update = operations[0]["Update"]
+
+        self.assertIn(
+            "#status = :open",
+            task_update["ConditionExpression"],
+        )
+
+        self.assertIn(
+            "REMOVE #gsi1pk, #gsi1sk",
+            task_update["UpdateExpression"],
+        )
+
+        self.assertEqual(
+            task_update["ExpressionAttributeValues"][":done"],
+            {"S": "DONE"},
+        )
+
+    def test_meta_update_decrements_open_count(self):
+        self.call_complete_task()
+
+        operations = (
+            self.client.transact_write_items.call_args.kwargs[
+                "TransactItems"
+            ]
+        )
+
+        meta_update = operations[1]["Update"]
+
+        self.assertIn(
+            "#openCount > :zero",
+            meta_update["ConditionExpression"],
+        )
+
+        self.assertEqual(
+            meta_update["ExpressionAttributeValues"][":decrement"],
+            {"N": "-1"},
+        )
+
+    def test_creates_task_completed_audit_record(self):
+        result = self.call_complete_task()
+
+        operations = (
+            self.client.transact_write_items.call_args.kwargs[
+                "TransactItems"
+            ]
+        )
+
+        raw_audit = operations[2]["Put"]["Item"]
+
+        deserializer = TypeDeserializer()
+
+        audit = {
+            key: deserializer.deserialize(value)
+            for key, value in raw_audit.items()
+        }
+
+        self.assertEqual(audit["action"], "TASK_COMPLETED")
+        self.assertEqual(audit["actorSub"], "user-test-001")
+        self.assertEqual(audit["actorRole"], "it")
+        self.assertEqual(
+            audit["details"]["taskId"],
+            "collect_company_assets",
+        )
+        self.assertEqual(audit["auditId"], result["auditId"])
+
+    def test_rejects_wrong_role_without_transaction(self):
+        with self.assertRaises(TaskForbiddenError):
+            self.call_complete_task({"hr"})
+
+        self.client.transact_write_items.assert_not_called()
+
+    def test_handles_task_concurrency_conflict(self):
+        self.client.transact_write_items.side_effect = (
+            FakeTransactionError([
+                "ConditionalCheckFailed",
+                "None",
+                "None",
+            ])
+        )
+
+        with self.assertRaises(TaskConflictError):
+            self.call_complete_task()
+
+    def test_handles_meta_condition_conflict(self):
+        self.client.transact_write_items.side_effect = (
+            FakeTransactionError([
+                "None",
+                "ConditionalCheckFailed",
+                "None",
+            ])
+        )
+
+        with self.assertRaises(TaskConflictError):
+            self.call_complete_task()
 
 if __name__ == "__main__":
     unittest.main()
