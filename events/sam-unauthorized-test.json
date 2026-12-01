@@ -1,0 +1,20 @@
+{
+  "version": "2.0",
+  "routeKey": "GET /departures/{departureId}",
+  "rawPath": "/departures/dep_test_001",
+  "rawQueryString": "",
+  "headers": {},
+  "requestContext": {
+    "http": {
+      "method": "GET",
+      "path": "/departures/dep_test_001",
+      "protocol": "HTTP/1.1",
+      "sourceIp": "127.0.0.1",
+      "userAgent": "sam-auth-test"
+    }
+  },
+  "pathParameters": {
+    "departureId": "dep_test_001"
+  },
+  "isBase64Encoded": false
+}

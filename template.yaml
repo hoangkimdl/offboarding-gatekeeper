@@ -1,0 +1,247 @@
+
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Offboarding Gatekeeper Lite - Serverless Employee
+  Offboarding Workflow and Compliance Tracking System.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+    Timeout: 15
+    MemorySize: 256
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref OffboardingWorkflowTable
+
+Resources:
+
+  # --------------------------------------------------
+  # 1. DynamoDB
+  # --------------------------------------------------
+
+  OffboardingWorkflowTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: gsi1pk
+          AttributeType: S
+        - AttributeName: gsi1sk
+          AttributeType: S
+
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+
+      GlobalSecondaryIndexes:
+        - IndexName: OpenTasksDueIndex
+          KeySchema:
+            - AttributeName: gsi1pk
+              KeyType: HASH
+            - AttributeName: gsi1sk
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+      SSESpecification:
+        SSEEnabled: true
+
+  # --------------------------------------------------
+  # 2. Amazon Cognito User Pool
+  # --------------------------------------------------
+
+  OffboardingUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+
+      UsernameAttributes:
+        - email
+
+      AutoVerifiedAttributes:
+        - email
+
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          RequireUppercase: true
+
+  # --------------------------------------------------
+  # 3. Cognito User Pool Client
+  # --------------------------------------------------
+
+  OffboardingUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "${AWS::StackName}-web-client"
+      UserPoolId: !Ref OffboardingUserPool
+
+      GenerateSecret: false
+
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+
+  # --------------------------------------------------
+  # 4. Cognito Groups
+  # --------------------------------------------------
+
+  OffboardingHRGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: hr
+      Description: Human Resources users.
+      UserPoolId: !Ref OffboardingUserPool
+
+  OffboardingITGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: it
+      Description: Information Technology users.
+      UserPoolId: !Ref OffboardingUserPool
+
+  OffboardingFinanceGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: finance
+      Description: Finance users.
+      UserPoolId: !Ref OffboardingUserPool
+
+  # --------------------------------------------------
+  # 5. API Gateway HTTP API
+  # --------------------------------------------------
+
+  OffboardingHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Name: !Sub "${AWS::StackName}-http-api"
+      StageName: prod
+
+      Auth:
+        DefaultAuthorizer: CognitoJwtAuthorizer
+
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${OffboardingUserPool}"
+
+              audience:
+                - !Ref OffboardingUserPoolClient
+
+  # --------------------------------------------------
+  # 6. Lambda CloudWatch Log Group
+  # --------------------------------------------------
+
+  OffboardingApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-api"
+      RetentionInDays: 14
+
+  # --------------------------------------------------
+  # 7. Lambda API Handler
+  # --------------------------------------------------
+
+  OffboardingApiFunction:
+    Type: AWS::Serverless::Function
+
+    DependsOn:
+      - OffboardingApiLogGroup
+
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-api"
+      Description: Handles employee offboarding API requests.
+
+      CodeUri: .
+      Handler: src.api.app.lambda_handler
+
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:TransactWriteItems
+              Resource:
+                - !GetAtt OffboardingWorkflowTable.Arn
+                - !Sub "${OffboardingWorkflowTable.Arn}/index/*"
+
+      Events:
+
+        CreateDeparture:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OffboardingHttpApi
+            Path: /departures
+            Method: POST
+            PayloadFormatVersion: "2.0"
+
+        GetDeparture:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OffboardingHttpApi
+            Path: /departures/{departureId}
+            Method: GET
+            PayloadFormatVersion: "2.0"
+
+        CompleteTask:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OffboardingHttpApi
+            Path: /departures/{departureId}/tasks/{taskId}/complete
+            Method: POST
+            PayloadFormatVersion: "2.0"
+
+        WaiveTask:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OffboardingHttpApi
+            Path: /departures/{departureId}/tasks/{taskId}/waive
+            Method: POST
+            PayloadFormatVersion: "2.0"
+
+# --------------------------------------------------
+# 8. Stack Outputs
+# --------------------------------------------------
+
+Outputs:
+
+  ApiEndpoint:
+    Description: API Gateway HTTP API endpoint.
+    Value: !Sub "https://${OffboardingHttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/prod"
+
+  DynamoDBTableName:
+    Description: DynamoDB workflow table name.
+    Value: !Ref OffboardingWorkflowTable
+
+  CognitoUserPoolId:
+    Description: Cognito User Pool ID.
+    Value: !Ref OffboardingUserPool
+
+  CognitoUserPoolClientId:
+    Description: Cognito User Pool Client ID.
+    Value: !Ref OffboardingUserPoolClient

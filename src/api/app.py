@@ -343,6 +343,15 @@ def lambda_handler(
         # Extract identity exclusively from validated JWT claims.
         actor = extract_actor(event)
 
+        # Enforce HR permissions before initializing AWS dependencies.
+        hr_only_routes = {
+        "POST /departures",
+        "POST /departures/{departureId}/tasks/{taskId}/waive",
+        }
+
+        if route_key in hr_only_routes:
+            require_role(actor, "hr")
+
         # Create shared dependencies after authentication.
         dynamodb_client = _get_dynamodb_client()
         table_name = _get_table_name()

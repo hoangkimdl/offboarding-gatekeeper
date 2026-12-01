@@ -1,0 +1,26 @@
+{
+  "version": "2.0",
+  "routeKey": "POST /departures",
+  "rawPath": "/departures",
+  "rawQueryString": "",
+  "headers": {},
+  "requestContext": {
+    "authorizer": {
+      "jwt": {
+        "claims": {
+          "sub": "user-it-test-001",
+          "cognito:groups": "[\"it\"]"
+        }
+      }
+    },
+    "http": {
+      "method": "POST",
+      "path": "/departures",
+      "protocol": "HTTP/1.1",
+      "sourceIp": "127.0.0.1",
+      "userAgent": "sam-role-test"
+    }
+  },
+  "body": "{\"employeeId\":\"EMP-LOCAL-001\",\"employeeName\":\"Test Employee\",\"department\":\"IT\",\"lastWorkingDate\":\"2026-12-15\"}",
+  "isBase64Encoded": false
+}
