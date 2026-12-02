@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from src.api.departure_service import (
+    DepartureConflictError,
     build_departure_records,
     build_transact_items,
     create_departure,
@@ -47,20 +48,30 @@ class TestDepartureService(unittest.TestCase):
 
         return build_departure_records(**arguments)
 
-    def test_builds_one_meta_eight_tasks_and_one_audit(self):
+    def test_builds_meta_eight_tasks_audit_and_employee_guard(self):
         records = self.build_records()
 
         self.assertEqual(
             set(records.keys()),
-            {"departure", "tasks", "audit"},
+            {"departure", "tasks", "audit", "employeeGuard"},
         )
         self.assertEqual(len(records["tasks"]), 8)
 
-        total_records = (
-            1 + len(records["tasks"]) + 1
+        self.assertEqual(
+            records["employeeGuard"]["PK"],
+            "EMP#EMP-DEMO-001",
+        )
+        self.assertEqual(
+            records["employeeGuard"]["SK"],
+            "ACTIVE_DEPARTURE",
+        )
+        self.assertEqual(
+            records["employeeGuard"]["departureId"],
+            records["departure"]["departureId"],
         )
 
-        self.assertEqual(total_records, 10)
+        total_records = 1 + len(records["tasks"]) + 1 + 1
+        self.assertEqual(total_records, 11)
 
     def test_departure_meta_has_correct_initial_values(self):
         records = self.build_records()
@@ -116,6 +127,11 @@ class TestDepartureService(unittest.TestCase):
                 last_working_date="15-12-2026"
             )
 
+        for invalid_date in ("20261215", "2026-W51-2"):
+            with self.subTest(invalid_date=invalid_date):
+                with self.assertRaises(ValueError):
+                    self.build_records(last_working_date=invalid_date)
+
     def test_rejects_incomplete_checklist(self):
         invalid_tasks = [
             dict(task) for task in self.tasks
@@ -127,7 +143,7 @@ class TestDepartureService(unittest.TestCase):
                 task_definitions=invalid_tasks
             )
 
-    def test_builds_ten_conditional_put_operations(self):
+    def test_builds_eleven_conditional_put_operations(self):
         records = self.build_records()
 
         operations = build_transact_items(
@@ -135,7 +151,11 @@ class TestDepartureService(unittest.TestCase):
             records=records,
         )
 
-        self.assertEqual(len(operations), 10)
+        self.assertEqual(len(operations), 11)
+
+        guard_item = operations[-1]["Put"]["Item"]
+        self.assertEqual(guard_item["PK"]["S"], "EMP#EMP-DEMO-001")
+        self.assertEqual(guard_item["SK"]["S"], "ACTIVE_DEPARTURE")
 
         for operation in operations:
             self.assertIn("Put", operation)
@@ -180,12 +200,60 @@ class TestDepartureService(unittest.TestCase):
             ]
         )
 
-        self.assertEqual(len(sent_operations), 10)
+        self.assertEqual(len(sent_operations), 11)
         self.assertEqual(result["departureId"], "dep_test_001")
         self.assertEqual(result["status"], "OPEN")
         self.assertEqual(result["totalTasks"], 8)
         self.assertEqual(result["openCount"], 8)
         self.assertEqual(len(result["taskIds"]), 8)
+
+    def test_maps_boto_style_employee_guard_conflict_without_reasons(self):
+        class BotoStyleTransactionError(Exception):
+            response = {
+                "Error": {
+                    "Code": "TransactionCanceledException",
+                    "Message": "Transaction cancelled.",
+                }
+            }
+
+        client = Mock()
+        client.transact_write_items.side_effect = BotoStyleTransactionError()
+        client.get_item.return_value = {
+            "Item": {"PK": {"S": "EMP#EMP-DEMO-001"}}
+        }
+
+        with self.assertRaises(DepartureConflictError):
+            create_departure(
+                dynamodb_client=client,
+                table_name="OffboardingWorkflow",
+                **self.default_arguments(),
+            )
+
+        guard_read = client.get_item.call_args.kwargs
+        self.assertEqual(
+            guard_read["Key"]["PK"]["S"],
+            "EMP#EMP-DEMO-001",
+        )
+
+    def test_does_not_mislabel_unrelated_transaction_cancellation(self):
+        class BotoStyleTransactionError(Exception):
+            response = {
+                "Error": {
+                    "Code": "TransactionCanceledException",
+                    "Message": "Transaction cancelled.",
+                }
+            }
+
+        client = Mock()
+        client.transact_write_items.side_effect = BotoStyleTransactionError()
+        client.get_item.return_value = {}
+
+        with self.assertRaises(BotoStyleTransactionError):
+            create_departure(
+                dynamodb_client=client,
+                table_name="OffboardingWorkflow",
+                **self.default_arguments(),
+            )
 
 
 if __name__ == "__main__":

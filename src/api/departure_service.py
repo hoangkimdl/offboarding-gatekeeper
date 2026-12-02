@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from datetime import date, datetime, timezone
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -58,6 +59,11 @@ def _parse_last_working_date(value: date | str) -> date:
             "last_working_date must use YYYY-MM-DD format."
         )
 
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is None:
+        raise ValueError(
+            "last_working_date must use YYYY-MM-DD format."
+        )
+
     try:
         return date.fromisoformat(value)
     except ValueError as exc:
@@ -99,8 +105,8 @@ def build_departure_records(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """
-    Build one departure META, eight TASK records,
-    and one initial AUDIT record.
+    Build one departure META, eight TASK records, one initial AUDIT record,
+    and one employee guard that prevents duplicate active departures.
 
     This function does not write to AWS.
     """
@@ -181,6 +187,17 @@ def build_departure_records(
     if job_title is not None:
         departure_item["jobTitle"] = job_title
 
+    # Create a unique guard to prevent duplicate active departures
+    # for the same employee.
+    employee_guard_item = {
+        "PK": f"EMP#{employee_id.upper()}",
+        "SK": "ACTIVE_DEPARTURE",
+        "entityType": "EMPLOYEE_GUARD",
+        "employeeId": employee_id,
+        "departureId": departure_id,
+        "createdAt": created_at_text,
+    }
+
     # Build the initial audit record using the shared Audit Service.
     audit_item = build_audit_item(
         departure_id=departure_id,
@@ -198,6 +215,7 @@ def build_departure_records(
         "departure": departure_item,
         "tasks": task_items,
         "audit": audit_item,
+        "employeeGuard": employee_guard_item,
     }
 
 
@@ -225,7 +243,7 @@ def build_transact_items(
     table_name: str,
     records: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Build the ten conditional Put operations for DynamoDB."""
+    """Build eleven conditional Put operations for DynamoDB."""
 
     table_name = _require_text(
         table_name, "table_name", 255
@@ -235,12 +253,14 @@ def build_transact_items(
         [records["departure"]]
         + records["tasks"]
         + [records["audit"]]
+        + [records["employeeGuard"]]
     )
 
-    if len(records["tasks"]) != 8 or len(items) != 10:
+    if len(records["tasks"]) != 8 or len(items) != 11:
         raise ValueError(
             "A departure transaction must contain "
-            "one META, eight TASK, and one AUDIT record."
+            "one META, eight TASK, one AUDIT, "
+            "and one EMPLOYEE_GUARD record."
         )
 
     transact_items = []
@@ -293,6 +313,38 @@ def _is_conditional_conflict(error: Exception) -> bool:
     )
 
 
+def _existing_departure_or_employee_guard(
+    *,
+    dynamodb_client: Any,
+    table_name: str,
+    employee_id: str,
+    departure_id: str,
+) -> bool:
+    """Check whether a cancelled create collided with an existing key."""
+
+    keys = (
+        {
+            "PK": {"S": f"EMP#{employee_id.upper()}"},
+            "SK": {"S": "ACTIVE_DEPARTURE"},
+        },
+        {
+            "PK": {"S": f"DEP#{departure_id}"},
+            "SK": {"S": "META"},
+        },
+    )
+
+    return any(
+        bool(
+            dynamodb_client.get_item(
+                TableName=table_name,
+                Key=key,
+                ConsistentRead=True,
+            ).get("Item")
+        )
+        for key in keys
+    )
+
+
 def create_departure(
     *,
     dynamodb_client: Any,
@@ -309,10 +361,13 @@ def create_departure(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """
-    Build and atomically write one departure and its related records.
+    Build and atomically write one META, eight TASK records, one AUDIT,
+    and one employee guard in the same transaction.
 
     dynamodb_client must be a low-level boto3 DynamoDB client.
     """
+
+    table_name = _require_text(table_name, "table_name", 255)
 
     records = build_departure_records(
         employee_id=employee_id,
@@ -344,6 +399,21 @@ def create_departure(
         if _is_conditional_conflict(exc):
             raise DepartureConflictError(
                 "A record with one of these keys already exists."
+            ) from exc
+
+        response = getattr(exc, "response", {}) or {}
+        error_code = response.get("Error", {}).get("Code")
+        if (
+            error_code == "TransactionCanceledException"
+            and _existing_departure_or_employee_guard(
+                dynamodb_client=dynamodb_client,
+                table_name=table_name,
+                employee_id=records["departure"]["employeeId"],
+                departure_id=records["departure"]["departureId"],
+            )
+        ):
+            raise DepartureConflictError(
+                "An active departure or a record with this ID already exists."
             ) from exc
 
         raise

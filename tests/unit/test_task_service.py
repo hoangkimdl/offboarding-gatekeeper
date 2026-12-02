@@ -116,6 +116,17 @@ class TestTaskService(unittest.TestCase):
                 task_definitions=self.tasks,
             )
 
+    def test_requires_exact_iso_calendar_date_format(self):
+        for invalid_date in ("20261215", "2026-W51-2"):
+            with self.subTest(invalid_date=invalid_date):
+                with self.assertRaises(ValueError):
+                    build_task_items(
+                        departure_id="DEP-TEST-001",
+                        last_working_date=invalid_date,
+                        created_at=self.created_at,
+                        task_definitions=self.tasks,
+                    )
+
     def test_rejects_missing_required_field(self):
         invalid_tasks = [dict(task) for task in self.tasks]
         del invalid_tasks[0]["description"]

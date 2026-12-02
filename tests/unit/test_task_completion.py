@@ -199,9 +199,24 @@ class TestCompleteTask(unittest.TestCase):
         }
 
         self.client = Mock()
-        self.client.get_item.return_value = {
-            "Item": self.serialized_task
+        self.serialized_meta = {
+            key: serializer.serialize(value)
+            for key, value in {
+                "PK": "DEP#DEP-TEST-001",
+                "SK": "META",
+                "status": "OPEN",
+                "openCount": 8,
+                "employeeId": "EMP-DEMO-001",
+            }.items()
         }
+
+        def read_item(**kwargs):
+            sort_key = kwargs["Key"]["SK"]["S"]
+            if sort_key == "META":
+                return {"Item": self.serialized_meta}
+            return {"Item": self.serialized_task}
+
+        self.client.get_item.side_effect = read_item
 
         self.now = datetime(
             2026, 12, 1, 2, 0,
@@ -288,7 +303,7 @@ class TestCompleteTask(unittest.TestCase):
         meta_update = operations[1]["Update"]
 
         self.assertIn(
-            "#openCount > :zero",
+            "#openCount = :expected",
             meta_update["ConditionExpression"],
         )
 
@@ -354,6 +369,81 @@ class TestCompleteTask(unittest.TestCase):
         with self.assertRaises(TaskConflictError):
             self.call_complete_task()
 
+    def test_releases_employee_guard_when_last_task_completes(self):
+        self.serialized_meta = {
+            key: TypeSerializer().serialize(value)
+            for key, value in {
+                "PK": "DEP#DEP-TEST-001",
+                "SK": "META",
+                "status": "OPEN",
+                "openCount": 1,
+                "employeeId": "EMP-DEMO-001",
+            }.items()
+        }
+
+        self.call_complete_task()
+        operations = self.client.transact_write_items.call_args.kwargs[
+            "TransactItems"
+        ]
+
+        self.assertEqual(len(operations), 4)
+        self.assertEqual(
+            operations[1]["Update"]["ExpressionAttributeValues"][":completed"],
+            {"S": "COMPLETED"},
+        )
+        self.assertIn("Delete", operations[2])
+        self.assertEqual(
+            operations[2]["Delete"]["Key"]["PK"]["S"],
+            "EMP#EMP-DEMO-001",
+        )
+
+    def test_retries_cancelled_transaction_after_count_race_without_reasons(self):
+        class BotoStyleTransactionError(Exception):
+            response = {
+                "Error": {
+                    "Code": "TransactionCanceledException",
+                    "Message": "Transaction cancelled.",
+                }
+            }
+
+        calls = 0
+
+        def transact(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                self.serialized_meta = {
+                    key: TypeSerializer().serialize(value)
+                    for key, value in {
+                        "PK": "DEP#DEP-TEST-001",
+                        "SK": "META",
+                        "status": "OPEN",
+                        "openCount": 1,
+                        "employeeId": "EMP-DEMO-001",
+                    }.items()
+                }
+                raise BotoStyleTransactionError()
+
+        self.serialized_meta = {
+            key: TypeSerializer().serialize(value)
+            for key, value in {
+                "PK": "DEP#DEP-TEST-001",
+                "SK": "META",
+                "status": "OPEN",
+                "openCount": 2,
+                "employeeId": "EMP-DEMO-001",
+            }.items()
+        }
+        self.client.transact_write_items.side_effect = transact
+
+        self.call_complete_task()
+
+        self.assertEqual(calls, 2)
+        retry_operations = self.client.transact_write_items.call_args.kwargs[
+            "TransactItems"
+        ]
+        self.assertEqual(len(retry_operations), 4)
+
 class TestWaiveTask(unittest.TestCase):
 
     def setUp(self):
@@ -375,9 +465,24 @@ class TestWaiveTask(unittest.TestCase):
         }
 
         self.client = Mock()
-        self.client.get_item.return_value = {
-            "Item": self.serialized_task
+        self.serialized_meta = {
+            key: serializer.serialize(value)
+            for key, value in {
+                "PK": "DEP#DEP-TEST-001",
+                "SK": "META",
+                "status": "OPEN",
+                "openCount": 8,
+                "employeeId": "EMP-DEMO-001",
+            }.items()
         }
+
+        def read_item(**kwargs):
+            sort_key = kwargs["Key"]["SK"]["S"]
+            if sort_key == "META":
+                return {"Item": self.serialized_meta}
+            return {"Item": self.serialized_task}
+
+        self.client.get_item.side_effect = read_item
 
         self.now = datetime(
             2026, 12, 1, 2, 0,
@@ -507,7 +612,7 @@ class TestWaiveTask(unittest.TestCase):
         meta_update = operations[1]["Update"]
 
         self.assertIn(
-            "#openCount > :zero",
+            "#openCount = :expected",
             meta_update["ConditionExpression"],
         )
 
@@ -559,6 +664,55 @@ class TestWaiveTask(unittest.TestCase):
         with self.assertRaises(TaskConflictError):
             self.call_waive_task()
 
+    def test_releases_employee_guard_when_last_task_is_waived(self):
+        self.serialized_meta = {
+            key: TypeSerializer().serialize(value)
+            for key, value in {
+                "PK": "DEP#DEP-TEST-001",
+                "SK": "META",
+                "status": "OPEN",
+                "openCount": 1,
+                "employeeId": "EMP-DEMO-001",
+            }.items()
+        }
+
+        self.call_waive_task()
+        operations = self.client.transact_write_items.call_args.kwargs[
+            "TransactItems"
+        ]
+
+        self.assertEqual(len(operations), 4)
+        self.assertEqual(
+            operations[1]["Update"]["ExpressionAttributeValues"][":completed"],
+            {"S": "COMPLETED"},
+        )
+        self.assertIn("Delete", operations[2])
+
+    def test_maps_boto_style_task_conflict_without_cancellation_reasons(self):
+        class BotoStyleTransactionError(Exception):
+            response = {
+                "Error": {
+                    "Code": "TransactionCanceledException",
+                    "Message": "Transaction cancelled.",
+                }
+            }
+
+        done_task = dict(self.task, status="DONE")
+        self.client.transact_write_items.side_effect = BotoStyleTransactionError()
+        self.client.get_item.side_effect = [
+            {"Item": self.serialized_task},
+            {"Item": self.serialized_meta},
+            {
+                "Item": {
+                    key: TypeSerializer().serialize(value)
+                    for key, value in done_task.items()
+                }
+            },
+        ]
+
+        with self.assertRaises(TaskConflictError):
+            self.call_waive_task()
+
     def test_handles_meta_condition_conflict(self):
         self.client.transact_write_items.side_effect = (
             FakeTransactionError([
@@ -574,12 +728,9 @@ class TestWaiveTask(unittest.TestCase):
     def test_rejects_task_that_is_not_open(self):
         self.task["status"] = "DONE"
 
-        serializer = TypeSerializer()
-        self.client.get_item.return_value = {
-            "Item": {
-                key: serializer.serialize(value)
-                for key, value in self.task.items()
-            }
+        self.serialized_task = {
+            key: TypeSerializer().serialize(value)
+            for key, value in self.task.items()
         }
 
         with self.assertRaises(TaskConflictError):

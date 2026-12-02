@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from src.api.app import lambda_handler
+from src.api.departure_service import DepartureConflictError
 
 
 class TestAPIHandler(unittest.TestCase):
@@ -104,6 +105,32 @@ class TestAPIHandler(unittest.TestCase):
             actor_sub="user-test-001",
             actor_role="hr",
             task_definitions=checklist,
+        )
+
+    def test_create_departure_conflict_returns_409(self):
+        body = {
+            "employeeId": "EMP-001",
+            "employeeName": "Test Employee",
+            "department": "IT",
+            "lastWorkingDate": "2026-12-15",
+        }
+
+        with patch(
+            "src.api.app._get_checklist",
+            return_value=[{"taskId": "test_task"}],
+        ), patch(
+            "src.api.app.create_departure",
+            side_effect=DepartureConflictError("Active departure exists."),
+        ):
+            response = lambda_handler(
+                self.make_event("POST /departures", body=body),
+                None,
+            )
+
+        self.assertEqual(response["statusCode"], 409)
+        self.assertEqual(
+            self.get_payload(response)["message"],
+            "Active departure exists.",
         )
 
     def test_get_departure_returns_200(self):

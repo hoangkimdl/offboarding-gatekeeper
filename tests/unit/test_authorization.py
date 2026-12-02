@@ -5,6 +5,7 @@ from src.api.authorization import (
     Actor,
     ForbiddenError,
     UnauthenticatedError,
+    _parse_roles,
     extract_actor,
     require_any_role,
     require_role,
@@ -159,6 +160,22 @@ class TestAuthorization(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_role(actor, "guest")
 
+    def test_parse_roles_accepts_api_gateway_formats(self):
+        cases = {
+            "[hr it]": {"hr", "it"},
+            "[hr]": {"hr"},
+            '["hr","it"]': {"hr", "it"},
+            "hr": {"hr"},
+            "[admin]": set(),
+            "": set(),
+        }
+
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    set(_parse_roles(raw)),
+                    expected,
+                )
 
 if __name__ == "__main__":
     unittest.main()

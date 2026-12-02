@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from uuid import uuid4
 import json
+import re
+from decimal import Decimal
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -152,6 +154,10 @@ def build_task_items(
         raise ValueError("departure_id must not be empty.")
 
     if isinstance(last_working_date, str):
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", last_working_date) is None:
+            raise ValueError(
+                "last_working_date must use YYYY-MM-DD format."
+            )
         try:
             last_working_date = date.fromisoformat(last_working_date)
         except ValueError as exc:
@@ -289,6 +295,249 @@ def _serialize_dynamodb_item(
         for key, value in item.items()
     }
 
+
+def _get_departure_meta(
+    *,
+    dynamodb_client: Any,
+    table_name: str,
+    departure_id: str,
+) -> dict[str, Any] | None:
+    """Read META consistently before decrementing its open task count."""
+
+    from boto3.dynamodb.types import TypeDeserializer
+
+    response = dynamodb_client.get_item(
+        TableName=table_name,
+        Key={
+            "PK": {"S": f"DEP#{departure_id}"},
+            "SK": {"S": "META"},
+        },
+        ConsistentRead=True,
+    )
+    raw_item = response.get("Item")
+    if not raw_item:
+        return None
+
+    deserializer = TypeDeserializer()
+    return {
+        key: deserializer.deserialize(value)
+        for key, value in raw_item.items()
+    }
+
+
+def _build_meta_update(
+    *,
+    table_name: str,
+    partition_key: str,
+    updated_at: str,
+    open_count: int,
+) -> dict[str, Any]:
+    """Build a count-checked META update and mark the final task complete."""
+
+    names = {
+        "#pk": "PK",
+        "#openCount": "openCount",
+        "#updatedAt": "updatedAt",
+    }
+    values = {
+        ":updated_at": {"S": updated_at},
+        ":decrement": {"N": "-1"},
+        ":expected": {"N": str(open_count)},
+    }
+    update_expression = "SET #updatedAt = :updated_at ADD #openCount :decrement"
+
+    if open_count == 1:
+        names["#status"] = "status"
+        names["#completedAt"] = "completedAt"
+        values[":completed"] = {"S": "COMPLETED"}
+        update_expression = (
+            "SET #status = :completed, #updatedAt = :updated_at, "
+            "#completedAt = :updated_at ADD #openCount :decrement"
+        )
+
+    return {
+        "Update": {
+            "TableName": table_name,
+            "Key": {
+                "PK": {"S": partition_key},
+                "SK": {"S": "META"},
+            },
+            "UpdateExpression": update_expression,
+            "ConditionExpression": (
+                "attribute_exists(#pk) AND #openCount = :expected"
+            ),
+            "ExpressionAttributeNames": names,
+            "ExpressionAttributeValues": values,
+        }
+    }
+
+
+def _build_employee_guard_delete(
+    *,
+    table_name: str,
+    employee_id: str,
+    departure_id: str,
+) -> dict[str, Any]:
+    """Delete only this departure's employee guard, if it still exists."""
+
+    return {
+        "Delete": {
+            "TableName": table_name,
+            "Key": {
+                "PK": {"S": f"EMP#{employee_id.upper()}"},
+                "SK": {"S": "ACTIVE_DEPARTURE"},
+            },
+            "ConditionExpression": (
+                "attribute_not_exists(#pk) OR #departureId = :departure_id"
+            ),
+            "ExpressionAttributeNames": {
+                "#pk": "PK",
+                "#departureId": "departureId",
+            },
+            "ExpressionAttributeValues": {
+                ":departure_id": {"S": departure_id},
+            },
+        }
+    }
+
+
+def _write_task_transition(
+    *,
+    dynamodb_client: Any,
+    table_name: str,
+    departure_id: str,
+    task_id: str,
+    updated_at: str,
+    task_update: dict[str, Any],
+    audit_put: dict[str, Any],
+) -> None:
+    """Write a task transition and retry safe count races using fresh reads."""
+
+    partition_key = f"DEP#{departure_id}"
+    meta = _get_departure_meta(
+        dynamodb_client=dynamodb_client,
+        table_name=table_name,
+        departure_id=departure_id,
+    )
+    raw_open_count = meta.get("openCount") if meta else None
+    if (
+        not meta
+        or meta.get("status") != "OPEN"
+        or isinstance(raw_open_count, bool)
+        or not isinstance(raw_open_count, (int, Decimal))
+    ):
+        raise TaskConflictError("The departure has no active open task count.")
+
+    open_count = int(raw_open_count)
+    employee_id = meta.get("employeeId")
+    if employee_id is not None and not isinstance(employee_id, str):
+        raise TaskConflictError("The departure has an invalid employee guard key.")
+    if open_count <= 0:
+        raise TaskConflictError("The departure has no remaining open tasks.")
+
+    for attempt in range(3):
+        operations = [
+            task_update,
+            _build_meta_update(
+                table_name=table_name,
+                partition_key=partition_key,
+                updated_at=updated_at,
+                open_count=open_count,
+            ),
+        ]
+        if open_count == 1 and employee_id:
+            operations.append(
+                _build_employee_guard_delete(
+                    table_name=table_name,
+                    employee_id=employee_id,
+                    departure_id=departure_id,
+                )
+            )
+        operations.append(audit_put)
+
+        try:
+            dynamodb_client.transact_write_items(
+                TransactItems=operations,
+                ClientRequestToken=str(uuid4()),
+                ReturnConsumedCapacity="TOTAL",
+            )
+            return
+        except Exception as exc:
+            response = getattr(exc, "response", {}) or {}
+            if response.get("Error", {}).get("Code") != "TransactionCanceledException":
+                raise
+
+            reasons = response.get("CancellationReasons", []) or []
+            if (
+                reasons
+                and isinstance(reasons[0], dict)
+                and reasons[0].get("Code") == "ConditionalCheckFailed"
+            ):
+                raise TaskConflictError(
+                    "The task was changed by another request or is no longer OPEN."
+                ) from exc
+
+            guard_index = 2
+            if (
+                open_count == 1
+                and employee_id
+                and len(reasons) > guard_index
+                and isinstance(reasons[guard_index], dict)
+                and reasons[guard_index].get("Code") == "ConditionalCheckFailed"
+            ):
+                raise TaskConflictError(
+                    "The employee guard belongs to a different departure."
+                ) from exc
+
+            # Boto3 may omit CancellationReasons. Inspect current state before
+            # mapping a transaction cancellation or retrying a count race.
+            try:
+                get_task_for_completion(
+                    dynamodb_client=dynamodb_client,
+                    table_name=table_name,
+                    departure_id=departure_id,
+                    task_id=task_id,
+                )
+            except (TaskConflictError, TaskNotFoundError) as state_error:
+                raise TaskConflictError(
+                    "The task was changed by another request or is no longer OPEN."
+                ) from state_error
+
+            fresh_meta = _get_departure_meta(
+                dynamodb_client=dynamodb_client,
+                table_name=table_name,
+                departure_id=departure_id,
+            )
+            if (
+                not fresh_meta
+                or fresh_meta.get("status") != "OPEN"
+                or isinstance(fresh_meta.get("openCount"), bool)
+                or not isinstance(fresh_meta.get("openCount"), (int, Decimal))
+                or int(fresh_meta["openCount"]) <= 0
+            ):
+                raise TaskConflictError(
+                    "The departure has no remaining open tasks."
+                ) from exc
+
+            fresh_count = int(fresh_meta["openCount"])
+            meta_condition_failed = (
+                len(reasons) > 1
+                and isinstance(reasons[1], dict)
+                and reasons[1].get("Code") == "ConditionalCheckFailed"
+            )
+            if fresh_count != open_count and attempt < 2:
+                open_count = fresh_count
+                continue
+
+            if meta_condition_failed:
+                raise TaskConflictError(
+                    "The departure task count changed during this update."
+                ) from exc
+
+            # An unexplained cancellation may be a resource or request error.
+            # Keep it visible to the API's normal error handler.
+            raise
+
 def complete_task(
     *,
     dynamodb_client: Any,
@@ -302,10 +551,9 @@ def complete_task(
     """
     Complete one OPEN task using an atomic DynamoDB transaction.
 
-    The transaction:
-    1. Updates the TASK record.
-    2. Decrements META.openCount.
-    3. Creates an append-only AUDIT record.
+    The transaction updates the TASK, decrements META.openCount, and creates
+    an append-only AUDIT record. The final task also completes META and deletes
+    the active employee guard in the same transaction.
     """
 
     for value, field_name in (
@@ -418,33 +666,6 @@ def complete_task(
             }
         },
         {
-            "Update": {
-                "TableName": table_name,
-                "Key": {
-                    "PK": {"S": partition_key},
-                    "SK": {"S": "META"},
-                },
-                "UpdateExpression": (
-                    "SET #updatedAt = :completed_at "
-                    "ADD #openCount :decrement"
-                ),
-                "ConditionExpression": (
-                    "attribute_exists(#pk) "
-                    "AND #openCount > :zero"
-                ),
-                "ExpressionAttributeNames": {
-                    "#pk": "PK",
-                    "#openCount": "openCount",
-                    "#updatedAt": "updatedAt",
-                },
-                "ExpressionAttributeValues": {
-                    ":completed_at": {"S": completed_at_text},
-                    ":decrement": {"N": "-1"},
-                    ":zero": {"N": "0"},
-                },
-            }
-        },
-        {
             "Put": {
                 "TableName": table_name,
                 "Item": _serialize_dynamodb_item(audit_item),
@@ -460,41 +681,15 @@ def complete_task(
         },
     ]
 
-    try:
-        dynamodb_client.transact_write_items(
-            TransactItems=transact_items,
-            ClientRequestToken=str(uuid4()),
-            ReturnConsumedCapacity="TOTAL",
-        )
-
-    except Exception as exc:
-        response = getattr(exc, "response", {}) or {}
-        error_code = response.get("Error", {}).get("Code")
-
-        if error_code == "TransactionCanceledException":
-            reasons = response.get("CancellationReasons", []) or []
-
-            # Operation 0: task update.
-            if (
-                len(reasons) > 0
-                and reasons[0].get("Code") == "ConditionalCheckFailed"
-            ):
-                raise TaskConflictError(
-                    "The task was changed by another request "
-                    "or is no longer OPEN."
-                ) from exc
-
-            # Operation 1: META update.
-            if (
-                len(reasons) > 1
-                and reasons[1].get("Code") == "ConditionalCheckFailed"
-            ):
-                raise TaskConflictError(
-                    "The departure record is missing "
-                    "or has no remaining open tasks."
-                ) from exc
-
-        raise
+    _write_task_transition(
+        dynamodb_client=dynamodb_client,
+        table_name=table_name,
+        departure_id=departure_id,
+        task_id=task_id,
+        updated_at=completed_at_text,
+        task_update=transact_items[0],
+        audit_put=transact_items[1],
+    )
 
     return {
         "departureId": departure_id,
@@ -520,10 +715,9 @@ def waive_task(
     """
     Waive one OPEN task by HR using an atomic DynamoDB transaction.
 
-    The transaction:
-    1. Updates the TASK record to WAIVED.
-    2. Decrements META.openCount.
-    3. Creates an append-only AUDIT record.
+    The transaction updates the TASK, decrements META.openCount, and creates
+    an append-only AUDIT record. The final task also completes META and deletes
+    the active employee guard in the same transaction.
 
     Only HR can waive a task, and a reason is mandatory.
     """
@@ -662,33 +856,6 @@ def waive_task(
             }
         },
         {
-            "Update": {
-                "TableName": table_name,
-                "Key": {
-                    "PK": {"S": partition_key},
-                    "SK": {"S": "META"},
-                },
-                "UpdateExpression": (
-                    "SET #updatedAt = :waived_at "
-                    "ADD #openCount :decrement"
-                ),
-                "ConditionExpression": (
-                    "attribute_exists(#pk) "
-                    "AND #openCount > :zero"
-                ),
-                "ExpressionAttributeNames": {
-                    "#pk": "PK",
-                    "#openCount": "openCount",
-                    "#updatedAt": "updatedAt",
-                },
-                "ExpressionAttributeValues": {
-                    ":waived_at": {"S": waived_at_text},
-                    ":decrement": {"N": "-1"},
-                    ":zero": {"N": "0"},
-                },
-            }
-        },
-        {
             "Put": {
                 "TableName": table_name,
                 "Item": _serialize_dynamodb_item(audit_item),
@@ -704,41 +871,15 @@ def waive_task(
         },
     ]
 
-    try:
-        dynamodb_client.transact_write_items(
-            TransactItems=transact_items,
-            ClientRequestToken=str(uuid4()),
-            ReturnConsumedCapacity="TOTAL",
-        )
-
-    except Exception as exc:
-        response = getattr(exc, "response", {}) or {}
-        error_code = response.get("Error", {}).get("Code")
-
-        if error_code == "TransactionCanceledException":
-            reasons = response.get("CancellationReasons", []) or []
-
-            # Operation 0: task update.
-            if (
-                len(reasons) > 0
-                and reasons[0].get("Code") == "ConditionalCheckFailed"
-            ):
-                raise TaskConflictError(
-                    "The task was changed by another request "
-                    "or is no longer OPEN."
-                ) from exc
-
-            # Operation 1: META update.
-            if (
-                len(reasons) > 1
-                and reasons[1].get("Code") == "ConditionalCheckFailed"
-            ):
-                raise TaskConflictError(
-                    "The departure record is missing "
-                    "or has no remaining open tasks."
-                ) from exc
-
-        raise
+    _write_task_transition(
+        dynamodb_client=dynamodb_client,
+        table_name=table_name,
+        departure_id=departure_id,
+        task_id=task_id,
+        updated_at=waived_at_text,
+        task_update=transact_items[0],
+        audit_put=transact_items[1],
+    )
 
     return {
         "departureId": departure_id,

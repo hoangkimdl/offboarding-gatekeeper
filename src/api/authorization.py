@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -56,21 +57,32 @@ def _extract_claims(event: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _parse_roles(value: Any) -> frozenset[str]:
-    """Parse allowed Cognito groups from the cognito:groups claim."""
+    """Parse Cognito groups from supported API Gateway claim formats."""
 
     if isinstance(value, str):
-        cleaned = value.strip()
+        text = value.strip()
 
-        if not cleaned:
+        if not text:
             return frozenset()
 
-        if cleaned.startswith("["):
+        if text.startswith("["):
             try:
-                value = json.loads(cleaned)
+                value = json.loads(text)
             except json.JSONDecodeError:
-                return frozenset()
+                value = [
+                    part
+                    for part in re.split(
+                        r"[\s,]+",
+                        text.strip("[]"),
+                    )
+                    if part
+                ]
         else:
-            value = [cleaned]
+            value = [
+                part
+                for part in re.split(r"[\s,]+", text)
+                if part
+            ]
 
     if not isinstance(value, (list, tuple, set, frozenset)):
         return frozenset()
