@@ -136,8 +136,13 @@ Resources:
   OffboardingHttpApi:
     Type: AWS::Serverless::HttpApi
     Properties:
-      Name: !Sub "${AWS::StackName}-http-api"
-      StageName: prod
+      StageName: dev
+
+      DefinitionBody:
+        openapi: "3.0.1"
+        info:
+          version: "1.0"
+        paths: {}
 
       Auth:
         DefaultAuthorizer: CognitoJwtAuthorizer
@@ -152,9 +157,20 @@ Resources:
               audience:
                 - !Ref OffboardingUserPoolClient
 
+      AccessLogSettings:
+        DestinationArn: !GetAtt OffboardingApiAccessLogGroup.Arn
+        Format: >-
+          {"requestId":"$context.requestId","sourceIp":"$context.identity.sourceIp","requestTime":"$context.requestTime","routeKey":"$context.routeKey","status":"$context.status"}
+
   # --------------------------------------------------
   # 6. Lambda CloudWatch Log Group
   # --------------------------------------------------
+
+  OffboardingApiAccessLogGroup:
+      Type: AWS::Logs::LogGroup
+      Properties:
+        LogGroupName: !Sub "/aws/apigateway/${AWS::StackName}-access"
+        RetentionInDays: 14
 
   OffboardingApiLogGroup:
     Type: AWS::Logs::LogGroup
@@ -232,7 +248,7 @@ Outputs:
 
   ApiEndpoint:
     Description: API Gateway HTTP API endpoint.
-    Value: !Sub "https://${OffboardingHttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/prod"
+    Value: !Sub "https://${OffboardingHttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/dev"
 
   DynamoDBTableName:
     Description: DynamoDB workflow table name.

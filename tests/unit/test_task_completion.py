@@ -238,6 +238,7 @@ class TestCompleteTask(unittest.TestCase):
         )
 
     def test_completes_task_successfully(self):
+        
         result = self.call_complete_task()
 
         self.assertEqual(result["taskId"], "collect_company_assets")
@@ -249,6 +250,41 @@ class TestCompleteTask(unittest.TestCase):
         )
 
         self.client.transact_write_items.assert_called_once()
+
+    def test_rejects_missing_employee_id(self):
+        self.serialized_meta.pop("employeeId")
+
+        with self.assertRaisesRegex(
+            TaskConflictError,
+            "invalid employee guard key",
+        ):
+            self.call_complete_task()
+
+        self.client.transact_write_items.assert_not_called()
+
+    def test_rejects_invalid_employee_id(self):
+        serializer = TypeSerializer()
+
+        invalid_values = [
+            "",
+            "   ",
+            123,
+            None,
+        ]
+
+        for value in invalid_values:
+            with self.subTest(employee_id=value):
+                self.serialized_meta["employeeId"] = (
+                    serializer.serialize(value)
+                )
+
+                with self.assertRaisesRegex(
+                    TaskConflictError,
+                    "invalid employee guard key",
+                ):
+                    self.call_complete_task()
+
+                self.client.transact_write_items.assert_not_called()
 
     def test_builds_three_transaction_operations(self):
         self.call_complete_task()
@@ -392,6 +428,16 @@ class TestCompleteTask(unittest.TestCase):
             {"S": "COMPLETED"},
         )
         self.assertIn("Delete", operations[2])
+        self.assertEqual(
+    operations[2]["Delete"]["ConditionExpression"],
+    "attribute_exists(#pk) AND #departureId = :departure_id",
+)
+        self.assertEqual(
+            operations[2]["Delete"]["ExpressionAttributeValues"][
+                ":departure_id"
+            ],
+            {"S": "DEP-TEST-001"},
+        )
         self.assertEqual(
             operations[2]["Delete"]["Key"]["PK"]["S"],
             "EMP#EMP-DEMO-001",
@@ -687,6 +733,16 @@ class TestWaiveTask(unittest.TestCase):
             {"S": "COMPLETED"},
         )
         self.assertIn("Delete", operations[2])
+        self.assertEqual(
+    operations[2]["Delete"]["ConditionExpression"],
+    "attribute_exists(#pk) AND #departureId = :departure_id",
+)
+        self.assertEqual(
+            operations[2]["Delete"]["ExpressionAttributeValues"][
+                ":departure_id"
+            ],
+            {"S": "DEP-TEST-001"},
+        )
 
     def test_maps_boto_style_task_conflict_without_cancellation_reasons(self):
         class BotoStyleTransactionError(Exception):

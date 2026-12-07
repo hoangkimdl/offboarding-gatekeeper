@@ -238,14 +238,112 @@ def _handle_create_departure(
 
     return _response(201, result)
 
+_DEPARTURE_BASE_FIELDS = (
+    "departureId",
+    "employeeId",
+    "employeeName",
+    "department",
+    "jobTitle",
+    "lastWorkingDate",
+    "status",
+)
+
+_DEPARTURE_HR_FIELDS = (
+    "totalTasks",
+    "openCount",
+    "createdAt",
+    "updatedAt",
+    "createdByRole",
+)
+
+_TASK_BASE_FIELDS = (
+    "taskId",
+    "title",
+    "description",
+    "ownerRole",
+    "status",
+    "dueDate",
+    "dueAt",
+    "createdAt",
+    "updatedAt",
+    "completedAt",
+    "waivedAt",
+)
+
+_TASK_HR_FIELDS = (
+    "completedByRole",
+    "waivedByRole",
+    "waiverReason",
+)
+
+
+def _filter_departure_response(
+    result: Mapping[str, Any],
+    actor: Any,
+) -> dict[str, Any]:
+    """Return only departure data permitted for the actor's roles."""
+
+    if not isinstance(result, Mapping):
+        raise RuntimeError("Invalid departure service response.")
+
+    departure = result.get("departure")
+    tasks = result.get("tasks")
+
+    if not isinstance(departure, Mapping) or not isinstance(tasks, list):
+        raise RuntimeError("Invalid departure response structure.")
+
+    actor_roles = actor.roles
+    is_hr = "hr" in actor_roles
+
+    departure_fields = list(_DEPARTURE_BASE_FIELDS)
+
+    if is_hr:
+        departure_fields.extend(_DEPARTURE_HR_FIELDS)
+
+    visible_departure = {
+        key: departure[key]
+        for key in departure_fields
+        if key in departure
+    }
+
+    task_fields = list(_TASK_BASE_FIELDS)
+
+    if is_hr:
+        task_fields.extend(_TASK_HR_FIELDS)
+
+    visible_tasks = []
+
+    for task in tasks:
+        if not isinstance(task, Mapping):
+            raise RuntimeError("Invalid task response structure.")
+
+        owner_role = task.get("ownerRole")
+
+        # HR can view all tasks.
+        # Other roles can only view their assigned tasks.
+        if not is_hr and owner_role not in actor_roles:
+            continue
+
+        visible_tasks.append({
+            key: task[key]
+            for key in task_fields
+            if key in task
+        })
+
+    return {
+        "departure": visible_departure,
+        "tasks": visible_tasks,
+    }
+
 
 def _handle_get_departure(
     *,
     event: Mapping[str, Any],
+    actor: Any,
     dynamodb_client: Any,
     table_name: str,
 ) -> dict[str, Any]:
-    """Read a departure and its task checklist."""
+    """Read a departure with role-based data filtering."""
 
     departure_id = _get_path_parameter(event, "departureId")
 
@@ -255,7 +353,12 @@ def _handle_get_departure(
         departure_id=departure_id,
     )
 
-    return _response(200, result)
+    filtered_result = _filter_departure_response(
+        result=result,
+        actor=actor,
+    )
+
+    return _response(200, filtered_result)
 
 
 def _handle_complete_task(
@@ -367,6 +470,7 @@ def lambda_handler(
         if route_key == "GET /departures/{departureId}":
             return _handle_get_departure(
                 event=event,
+                actor=actor,
                 dynamodb_client=dynamodb_client,
                 table_name=table_name,
             )

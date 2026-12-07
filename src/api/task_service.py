@@ -338,11 +338,13 @@ def _build_meta_update(
         "#pk": "PK",
         "#openCount": "openCount",
         "#updatedAt": "updatedAt",
+        "#status": "status",
     }
     values = {
         ":updated_at": {"S": updated_at},
         ":decrement": {"N": "-1"},
         ":expected": {"N": str(open_count)},
+        ":open": {"S": "OPEN"},
     }
     update_expression = "SET #updatedAt = :updated_at ADD #openCount :decrement"
 
@@ -364,7 +366,9 @@ def _build_meta_update(
             },
             "UpdateExpression": update_expression,
             "ConditionExpression": (
-                "attribute_exists(#pk) AND #openCount = :expected"
+                 "attribute_exists(#pk) "
+                 "AND #status = :open "
+                 "AND #openCount = :expected"
             ),
             "ExpressionAttributeNames": names,
             "ExpressionAttributeValues": values,
@@ -388,7 +392,7 @@ def _build_employee_guard_delete(
                 "SK": {"S": "ACTIVE_DEPARTURE"},
             },
             "ConditionExpression": (
-                "attribute_not_exists(#pk) OR #departureId = :departure_id"
+                "attribute_exists(#pk) AND #departureId = :departure_id"
             ),
             "ExpressionAttributeNames": {
                 "#pk": "PK",
@@ -430,7 +434,7 @@ def _write_task_transition(
 
     open_count = int(raw_open_count)
     employee_id = meta.get("employeeId")
-    if employee_id is not None and not isinstance(employee_id, str):
+    if not isinstance(employee_id, str) or not employee_id.strip():
         raise TaskConflictError("The departure has an invalid employee guard key.")
     if open_count <= 0:
         raise TaskConflictError("The departure has no remaining open tasks.")
@@ -445,7 +449,7 @@ def _write_task_transition(
                 open_count=open_count,
             ),
         ]
-        if open_count == 1 and employee_id:
+        if open_count == 1:
             operations.append(
                 _build_employee_guard_delete(
                     table_name=table_name,

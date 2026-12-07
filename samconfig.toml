@@ -1,0 +1,14 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "offboarding-gatekeeper-dev"
+resolve_s3 = true
+s3_prefix = "offboarding-gatekeeper-dev"
+region = "ap-southeast-1"
+profile = "offboarding-deployer"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+image_repositories = []
+
+[default.global.parameters]
+region = "ap-southeast-1"

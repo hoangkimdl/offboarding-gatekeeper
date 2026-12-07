@@ -255,6 +255,32 @@ class TestDepartureService(unittest.TestCase):
                 **self.default_arguments(),
             )
 
+    def test_maps_transaction_conditional_failure_with_reasons(self):
+        class BotoStyleTransactionError(Exception):
+            response = {
+                "Error": {
+                    "Code": "TransactionCanceledException",
+                    "Message": "Transaction cancelled.",
+                },
+                "CancellationReasons": (
+                    [{"Code": "None"} for _ in range(10)]
+                    + [{"Code": "ConditionalCheckFailed"}]
+                ),
+            }
+
+        client = Mock()
+        client.transact_write_items.side_effect = (
+            BotoStyleTransactionError()
+        )
+
+        with self.assertRaises(DepartureConflictError):
+            create_departure(
+                dynamodb_client=client,
+                table_name="OffboardingWorkflow",
+                **self.default_arguments(),
+            )
+
+        client.get_item.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()
