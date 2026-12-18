@@ -6,6 +6,8 @@ from datetime import date, datetime, timezone
 import re
 from typing import Any
 from uuid import uuid4
+import base64
+import json
 
 from .audit_service import build_audit_item
 from .task_service import (
@@ -570,3 +572,139 @@ def get_departure(
         "departure": departure,
         "tasks": tasks,
     }
+
+
+def _encode_departure_scan_token(last_evaluated_key: dict[str, Any]) -> str:
+    """Encode a DynamoDB pagination key for API clients."""
+
+    raw = json.dumps(
+        last_evaluated_key,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    return (
+        base64.urlsafe_b64encode(raw)
+        .decode("ascii")
+        .rstrip("=")
+    )
+
+
+def _decode_departure_scan_token(token: str | None) -> dict[str, Any] | None:
+    """Decode and validate a DynamoDB pagination token."""
+
+    if token is None or token == "":
+        return None
+
+    if not isinstance(token, str) or len(token) > 4096:
+        raise ValueError("Invalid pagination token.")
+
+    try:
+        padding = "=" * (-len(token) % 4)
+        raw = base64.urlsafe_b64decode(token + padding)
+        key = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Invalid pagination token.") from exc
+
+    if not isinstance(key, dict) or set(key) != {"PK", "SK"}:
+        raise ValueError("Invalid pagination token.")
+
+    for attribute in ("PK", "SK"):
+        value = key.get(attribute)
+
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"S"}
+            or not isinstance(value["S"], str)
+            or not value["S"]
+        ):
+            raise ValueError("Invalid pagination token.")
+
+    return key
+
+
+def list_departures(
+    *,
+    dynamodb_client: Any,
+    table_name: str,
+    page_size: int = 100,
+    next_token: str | None = None,
+) -> dict[str, Any]:
+    """
+    List Departure META records using a filtered, paginated table scan.
+
+    This is suitable for the current small demo dataset.
+    HR-only authorization is enforced by the API handler.
+    """
+
+    table_name = _require_text(
+        table_name,
+        "table_name",
+        255,
+    )
+
+    if (
+        isinstance(page_size, bool)
+        or not isinstance(page_size, int)
+        or not 1 <= page_size <= 100
+    ):
+        raise ValueError("page_size must be between 1 and 100.")
+
+    exclusive_start_key = _decode_departure_scan_token(next_token)
+
+    scan_params = {
+        "TableName": table_name,
+        "Limit": page_size,
+        "FilterExpression": (
+            "#entity_type = :departure_type AND #sk = :meta"
+        ),
+        "ProjectionExpression": (
+            "#departure_id, #employee_id, #employee_name, "
+            "#department, #job_title, #last_working_date, "
+            "#status, #total_tasks, #open_count, "
+            "#created_at, #updated_at"
+        ),
+        "ExpressionAttributeNames": {
+            "#entity_type": "entityType",
+            "#sk": "SK",
+            "#departure_id": "departureId",
+            "#employee_id": "employeeId",
+            "#employee_name": "employeeName",
+            "#department": "department",
+            "#job_title": "jobTitle",
+            "#last_working_date": "lastWorkingDate",
+            "#status": "status",
+            "#total_tasks": "totalTasks",
+            "#open_count": "openCount",
+            "#created_at": "createdAt",
+            "#updated_at": "updatedAt",
+        },
+        "ExpressionAttributeValues": {
+            ":departure_type": {"S": "DEPARTURE"},
+            ":meta": {"S": "META"},
+        },
+    }
+
+    if exclusive_start_key:
+        scan_params["ExclusiveStartKey"] = exclusive_start_key
+
+    response = dynamodb_client.scan(**scan_params)
+
+    items = [
+        _deserialize_item(item)
+        for item in response.get("Items", [])
+    ]
+
+    last_evaluated_key = response.get("LastEvaluatedKey")
+    encoded_next_token = (
+        _encode_departure_scan_token(last_evaluated_key)
+        if last_evaluated_key
+        else None
+    )
+
+    return {
+        "items": items,
+        "count": len(items),
+        "nextToken": encoded_next_token,
+        "hasMore": encoded_next_token is not None,
+    }
+

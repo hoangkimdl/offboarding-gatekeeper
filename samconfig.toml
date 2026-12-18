@@ -1,9 +1,9 @@
 version = 0.1
 
 [default.deploy.parameters]
-stack_name = "offboarding-gatekeeper-dev"
+stack_name = "offboarding-gatekeeper-dev-sweeper"
 resolve_s3 = true
-s3_prefix = "offboarding-gatekeeper-dev"
+s3_prefix = "offboarding-gatekeeper-dev-sweeper"
 region = "ap-southeast-1"
 profile = "offboarding-deployer"
 confirm_changeset = true

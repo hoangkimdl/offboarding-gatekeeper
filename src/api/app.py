@@ -22,6 +22,7 @@ from .departure_service import (
     DepartureNotFoundError,
     create_departure,
     get_departure,
+    list_departures,
 )
 
 from .task_service import (
@@ -43,6 +44,7 @@ _DYNAMODB_CLIENT = None
 # Supported API Gateway HTTP API routes.
 SUPPORTED_ROUTES = {
     "POST /departures",
+    "GET /departures",
     "GET /departures/{departureId}",
     "POST /departures/{departureId}/tasks/{taskId}/complete",
     "POST /departures/{departureId}/tasks/{taskId}/waive",
@@ -336,6 +338,77 @@ def _filter_departure_response(
     }
 
 
+def _handle_list_departures(
+    *,
+    event: Mapping[str, Any],
+    actor: Any,
+    dynamodb_client: Any,
+    table_name: str,
+) -> dict[str, Any]:
+    """List departures. Only HR can access the full list."""
+
+    require_role(actor, "hr")
+
+    query_params = event.get("queryStringParameters") or {}
+
+    if not isinstance(query_params, Mapping):
+        raise ValueError("Invalid query string parameters.")
+
+    raw_page_size = query_params.get("pageSize", "50")
+
+    try:
+        page_size = int(raw_page_size)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "pageSize must be an integer between 1 and 100."
+        ) from exc
+
+    if isinstance(raw_page_size, bool) or not 1 <= page_size <= 100:
+        raise ValueError("pageSize must be between 1 and 100.")
+
+    next_token = query_params.get("nextToken")
+
+    if next_token is not None and not isinstance(next_token, str):
+        raise ValueError("Invalid pagination token.")
+
+    result = list_departures(
+        dynamodb_client=dynamodb_client,
+        table_name=table_name,
+        page_size=page_size,
+        next_token=next_token,
+    )
+
+    if not isinstance(result, Mapping) or not isinstance(
+        result.get("items"), list
+    ):
+        raise RuntimeError("Invalid departure list response.")
+
+    allowed_fields = (
+        *_DEPARTURE_BASE_FIELDS,
+        *_DEPARTURE_HR_FIELDS,
+    )
+
+    visible_items = [
+        {
+            key: item[key]
+            for key in allowed_fields
+            if key in item
+        }
+        for item in result["items"]
+        if isinstance(item, Mapping)
+    ]
+
+    return _response(
+        200,
+        {
+            "items": visible_items,
+            "count": len(visible_items),
+            "nextToken": result.get("nextToken"),
+            "hasMore": bool(result.get("hasMore", False)),
+        },
+    )
+
+
 def _handle_get_departure(
     *,
     event: Mapping[str, Any],
@@ -448,6 +521,7 @@ def lambda_handler(
 
         # Enforce HR permissions before initializing AWS dependencies.
         hr_only_routes = {
+            "GET /departures",
         "POST /departures",
         "POST /departures/{departureId}/tasks/{taskId}/waive",
         }
@@ -461,6 +535,14 @@ def lambda_handler(
 
         if route_key == "POST /departures":
             return _handle_create_departure(
+                event=event,
+                actor=actor,
+                dynamodb_client=dynamodb_client,
+                table_name=table_name,
+            )
+
+        if route_key == "GET /departures":
+            return _handle_list_departures(
                 event=event,
                 actor=actor,
                 dynamodb_client=dynamodb_client,

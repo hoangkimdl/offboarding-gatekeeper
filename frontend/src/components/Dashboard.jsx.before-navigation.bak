@@ -1,0 +1,680 @@
+﻿import { useState } from 'react'
+import {
+  Activity,
+  ArrowRight,
+  CalendarDays,
+  CheckCircle2,
+  ClipboardList,
+  FilePlus2,
+  LogOut,
+  Search,
+  ShieldCheck,
+  Users,
+  XCircle,
+} from 'lucide-react'
+import {
+  createDeparture,
+  getDeparture,
+  completeTask,
+  waiveTask,
+} from '../services/api'
+import './Dashboard.css'
+
+const ROLE_NAMES = {
+  hr: 'Human Resources',
+  it: 'IT Operations',
+  finance: 'Finance',
+}
+
+function formatDate(value) {
+  if (!value) return 'Not provided'
+
+  const date = new Date(`${value}T00:00:00`)
+
+  return Number.isNaN(date.getTime())
+    ? value
+    : date.toLocaleDateString('en-GB', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      })
+}
+
+function StatusBadge({ status }) {
+  const normalized = String(status || '').toUpperCase()
+
+  return (
+    <span className={`status-badge status-${normalized.toLowerCase()}`}>
+      {normalized || 'UNKNOWN'}
+    </span>
+  )
+}
+
+function Dashboard({ authUser, onSignOut }) {
+  const isHR = authUser.role === 'hr'
+
+  const [form, setForm] = useState({
+    employeeId: '',
+    employeeName: '',
+    department: '',
+    jobTitle: '',
+    lastWorkingDate: '',
+  })
+
+  const [departureId, setDepartureId] = useState('')
+  const [departureResult, setDepartureResult] = useState(null)
+
+  const [creating, setCreating] = useState(false)
+  const [searching, setSearching] = useState(false)
+  const [processingTask, setProcessingTask] = useState(null)
+
+  const [notice, setNotice] = useState(null)
+  const [error, setError] = useState(null)
+
+  const [waivingTaskId, setWaivingTaskId] = useState(null)
+  const [waiverReason, setWaiverReason] = useState('')
+
+  async function loadDeparture(id) {
+    const result = await getDeparture(id)
+    setDepartureResult(result)
+    setDepartureId(id)
+    return result
+  }
+
+  function handleFormChange(event) {
+    const { name, value } = event.target
+
+    setForm((current) => ({
+      ...current,
+      [name]: value,
+    }))
+  }
+
+  async function handleCreateDeparture(event) {
+    event.preventDefault()
+
+    setCreating(true)
+    setError(null)
+    setNotice(null)
+    setDepartureResult(null)
+
+    try {
+      const payload = {
+        employeeId: form.employeeId.trim(),
+        employeeName: form.employeeName.trim(),
+        department: form.department.trim(),
+        lastWorkingDate: form.lastWorkingDate,
+      }
+
+      if (form.jobTitle.trim()) {
+        payload.jobTitle = form.jobTitle.trim()
+      }
+
+      const result = await createDeparture(payload)
+
+      if (!result?.departureId) {
+        throw new Error('The API did not return a Departure ID.')
+      }
+
+      setNotice({
+        type: 'success',
+        text: `Departure created successfully: ${result.departureId}`,
+      })
+
+      setForm({
+        employeeId: '',
+        employeeName: '',
+        department: '',
+        jobTitle: '',
+        lastWorkingDate: '',
+      })
+
+      await loadDeparture(result.departureId)
+    } catch (err) {
+      setError(err.message || 'Unable to create Departure.')
+    } finally {
+      setCreating(false)
+    }
+  }
+
+  async function handleSearch(event) {
+    event.preventDefault()
+
+    const id = departureId.trim()
+
+    if (!id) {
+      setError('Please enter a Departure ID.')
+      return
+    }
+
+    setSearching(true)
+    setError(null)
+    setNotice(null)
+    setDepartureResult(null)
+
+    try {
+      await loadDeparture(id)
+    } catch (err) {
+      setError(err.message || 'Unable to retrieve Departure.')
+    } finally {
+      setSearching(false)
+    }
+  }
+
+  async function handleCompleteTask(task) {
+    const currentId = departureResult?.departure?.departureId
+
+    if (!currentId || !task.taskId) return
+
+    setProcessingTask(task.taskId)
+    setError(null)
+    setNotice(null)
+
+    try {
+      await completeTask(currentId, task.taskId)
+
+      setNotice({
+        type: 'success',
+        text: 'Task completed successfully.',
+      })
+
+      await loadDeparture(currentId)
+    } catch (err) {
+      setError(err.message || 'Unable to complete task.')
+    } finally {
+      setProcessingTask(null)
+    }
+  }
+
+  async function handleWaiveTask(event) {
+    event.preventDefault()
+
+    const currentId = departureResult?.departure?.departureId
+    const reason = waiverReason.trim()
+
+    if (!currentId || !waivingTaskId) return
+
+    if (!reason) {
+      setError('Please provide a reason for waiving this task.')
+      return
+    }
+
+    setProcessingTask(waivingTaskId)
+    setError(null)
+    setNotice(null)
+
+    try {
+      await waiveTask(currentId, waivingTaskId, reason)
+
+      setNotice({
+        type: 'success',
+        text: 'Task waived successfully.',
+      })
+
+      setWaivingTaskId(null)
+      setWaiverReason('')
+
+      await loadDeparture(currentId)
+    } catch (err) {
+      setError(err.message || 'Unable to waive task.')
+    } finally {
+      setProcessingTask(null)
+    }
+  }
+
+  const departure = departureResult?.departure
+  const tasks = departureResult?.tasks || []
+
+  const doneCount = tasks.filter(
+    (task) => task.status === 'DONE',
+  ).length
+
+  const waivedCount = tasks.filter(
+    (task) => task.status === 'WAIVED',
+  ).length
+
+  const openCount = tasks.filter(
+    (task) => task.status === 'OPEN',
+  ).length
+
+  return (
+    <div className="dashboard-shell">
+      <aside className="dashboard-sidebar">
+        <div className="sidebar-brand">
+          <div className="sidebar-brand-icon">
+            <ShieldCheck size={25} />
+          </div>
+
+          <div>
+            <strong>Offboarding</strong>
+            <span>Gatekeeper</span>
+          </div>
+        </div>
+
+        <div className="sidebar-section-label">
+          WORKSPACE
+        </div>
+
+        <div className="sidebar-nav-item active">
+          <Activity size={18} />
+          <span>Dashboard</span>
+        </div>
+
+        <div className="sidebar-nav-item">
+          <Users size={18} />
+          <span>Departures</span>
+        </div>
+
+        <div className="sidebar-nav-item">
+          <ClipboardList size={18} />
+          <span>Task Management</span>
+        </div>
+
+        <div className="sidebar-user">
+          <div className="avatar">
+            {authUser.role?.slice(0, 2).toUpperCase() || 'US'}
+          </div>
+
+          <div className="sidebar-user-info">
+            <strong>{authUser.email || authUser.username}</strong>
+            <span>{ROLE_NAMES[authUser.role] || 'User'}</span>
+          </div>
+        </div>
+      </aside>
+
+      <main className="dashboard-main">
+        <header className="dashboard-topbar">
+          <div>
+            <span className="breadcrumb">Workspace / Dashboard</span>
+            <h1>Dashboard</h1>
+          </div>
+
+          <button
+            className="dashboard-signout"
+            type="button"
+            onClick={onSignOut}
+          >
+            <LogOut size={17} />
+            Sign out
+          </button>
+        </header>
+
+        <div className="dashboard-content">
+          <section className="dashboard-welcome">
+            <div>
+              <span className="dashboard-eyebrow">
+                {ROLE_NAMES[authUser.role] || 'WORKSPACE'}
+              </span>
+
+              <h2>Welcome to your workspace</h2>
+
+              <p>
+                Manage employee offboarding activities and
+                track assigned tasks.
+              </p>
+            </div>
+
+            <div className="welcome-shield">
+              <ShieldCheck size={42} />
+            </div>
+          </section>
+
+          {(error || notice) && (
+            <div
+              className={`dashboard-alert ${
+                error ? 'alert-error' : 'alert-success'
+              }`}
+              role="status"
+            >
+              {error ? <XCircle size={18} /> : <CheckCircle2 size={18} />}
+              <span>{error || notice.text}</span>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null)
+                  setNotice(null)
+                }}
+                aria-label="Dismiss notification"
+              >
+                <XCircle size={16} />
+              </button>
+            </div>
+          )}
+
+          {isHR && (
+            <section className="dashboard-panel">
+              <div className="panel-heading">
+                <div className="panel-icon">
+                  <FilePlus2 size={21} />
+                </div>
+
+                <div>
+                  <h3>Create New Departure</h3>
+                  <p>
+                    Enter employee information to start an offboarding workflow.
+                  </p>
+                </div>
+              </div>
+
+              <form
+                className="departure-form"
+                onSubmit={handleCreateDeparture}
+              >
+                <div className="form-grid">
+                  <div className="form-field">
+                    <label htmlFor="employeeId">Employee ID *</label>
+                    <input
+                      id="employeeId"
+                      name="employeeId"
+                      value={form.employeeId}
+                      onChange={handleFormChange}
+                      placeholder="e.g. EMP-001"
+                      maxLength={64}
+                      required
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label htmlFor="employeeName">Employee Name *</label>
+                    <input
+                      id="employeeName"
+                      name="employeeName"
+                      value={form.employeeName}
+                      onChange={handleFormChange}
+                      placeholder="Full name"
+                      maxLength={150}
+                      required
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label htmlFor="department">Department *</label>
+                    <input
+                      id="department"
+                      name="department"
+                      value={form.department}
+                      onChange={handleFormChange}
+                      placeholder="e.g. Engineering"
+                      maxLength={100}
+                      required
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label htmlFor="jobTitle">Job Title</label>
+                    <input
+                      id="jobTitle"
+                      name="jobTitle"
+                      value={form.jobTitle}
+                      onChange={handleFormChange}
+                      placeholder="e.g. Software Engineer"
+                      maxLength={100}
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label htmlFor="lastWorkingDate">
+                      Last Working Date *
+                    </label>
+                    <input
+                      id="lastWorkingDate"
+                      name="lastWorkingDate"
+                      type="date"
+                      value={form.lastWorkingDate}
+                      onChange={handleFormChange}
+                      required
+                    />
+                  </div>
+                </div>
+
+                <div className="form-footer">
+                  <span className="required-note">* Required fields</span>
+
+                  <button
+                    type="submit"
+                    className="primary-action"
+                    disabled={creating}
+                  >
+                    {creating ? 'Creating...' : 'Create Departure'}
+                    <ArrowRight size={17} />
+                  </button>
+                </div>
+              </form>
+            </section>
+          )}
+
+          <section className="dashboard-panel">
+            <div className="panel-heading">
+              <div className="panel-icon">
+                <Search size={21} />
+              </div>
+
+              <div>
+                <h3>Find Departure</h3>
+                <p>
+                  Retrieve a departure and view tasks available to your role.
+                </p>
+              </div>
+            </div>
+
+            <form className="search-form" onSubmit={handleSearch}>
+              <div className="search-input">
+                <Search size={18} />
+                <input
+                  className="search-input-field"
+                  type="text"
+                  value={departureId}
+                  onChange={(event) => setDepartureId(event.target.value)}
+                  placeholder="Enter Departure ID"
+                  required
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="primary-action"
+                disabled={searching}
+              >
+                {searching ? 'Searching...' : 'Search'}
+                <ArrowRight size={17} />
+              </button>
+            </form>
+          </section>
+
+          {departure && (
+            <section className="dashboard-panel result-panel">
+              <div className="result-heading">
+                <div>
+                  <span className="dashboard-eyebrow">
+                    DEPARTURE DETAILS
+                  </span>
+
+                  <h3>{departure.employeeName}</h3>
+                  <p>{departure.departureId}</p>
+                </div>
+
+                <StatusBadge status={departure.status} />
+              </div>
+
+              <div className="departure-information">
+                <div>
+                  <span>Employee ID</span>
+                  <strong>{departure.employeeId}</strong>
+                </div>
+
+                <div>
+                  <span>Department</span>
+                  <strong>{departure.department}</strong>
+                </div>
+
+                <div>
+                  <span>Job Title</span>
+                  <strong>{departure.jobTitle || 'Not provided'}</strong>
+                </div>
+
+                <div>
+                  <span>Last Working Date</span>
+                  <strong>{formatDate(departure.lastWorkingDate)}</strong>
+                </div>
+              </div>
+
+              <div className="task-summary">
+                <div>
+                  <strong>{tasks.length}</strong>
+                  <span>Visible Tasks</span>
+                </div>
+
+                <div>
+                  <strong>{openCount}</strong>
+                  <span>Open</span>
+                </div>
+
+                <div>
+                  <strong>{doneCount}</strong>
+                  <span>Completed</span>
+                </div>
+
+                <div>
+                  <strong>{waivedCount}</strong>
+                  <span>Waived</span>
+                </div>
+              </div>
+
+              <div className="task-list-heading">
+                <div>
+                  <h4>Task Checklist</h4>
+                  <p>Tasks visible to your assigned role.</p>
+                </div>
+                <span>{tasks.length} tasks</span>
+              </div>
+
+              <div className="task-list">
+                {tasks.map((task) => {
+                  const canComplete =
+                    task.status === 'OPEN' &&
+                    task.ownerRole === authUser.role
+
+                  const canWaive =
+                    isHR && task.status === 'OPEN'
+
+                  const busy = processingTask === task.taskId
+
+                  return (
+                    <article className="task-card" key={task.taskId}>
+                      <div className="task-card-main">
+                        <div className="task-title-row">
+                          <h5>{task.title}</h5>
+                          <StatusBadge status={task.status} />
+                        </div>
+
+                        <p>{task.description}</p>
+
+                        <div className="task-metadata">
+                          <span>
+                            <Users size={14} />
+                            {task.ownerRole.toUpperCase()}
+                          </span>
+
+                          <span>
+                            <CalendarDays size={14} />
+                            Due {formatDate(task.dueDate)}
+                          </span>
+                        </div>
+                      </div>
+
+                      {(canComplete || canWaive) && (
+                        <div className="task-actions">
+                          {canComplete && (
+                            <button
+                              type="button"
+                              className="complete-button"
+                              disabled={busy}
+                              onClick={() => handleCompleteTask(task)}
+                            >
+                              {busy ? 'Saving...' : 'Complete'}
+                            </button>
+                          )}
+
+                          {canWaive && (
+                            <button
+                              type="button"
+                              className="waive-button"
+                              disabled={busy}
+                              onClick={() => {
+                                setWaivingTaskId(task.taskId)
+                                setWaiverReason('')
+                                setError(null)
+                              }}
+                            >
+                              Waive
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {waivingTaskId === task.taskId && (
+                        <form
+                          className="waiver-form"
+                          onSubmit={handleWaiveTask}
+                        >
+                          <label htmlFor={`reason-${task.taskId}`}>
+                            Reason for waiving this task
+                          </label>
+
+                          <textarea
+                            id={`reason-${task.taskId}`}
+                            value={waiverReason}
+                            onChange={(event) =>
+                              setWaiverReason(event.target.value)
+                            }
+                            placeholder="Enter the reason..."
+                            maxLength={1000}
+                            required
+                          />
+
+                          <div>
+                            <button
+                              type="button"
+                              className="cancel-button"
+                              onClick={() => setWaivingTaskId(null)}
+                              disabled={busy}
+                            >
+                              Cancel
+                            </button>
+
+                            <button
+                              type="submit"
+                              className="waive-confirm-button"
+                              disabled={busy}
+                            >
+                              {busy ? 'Saving...' : 'Confirm Waive'}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                    </article>
+                  )
+                })}
+
+                {tasks.length === 0 && (
+                  <p className="empty-state">
+                    No tasks are available for your role.
+                  </p>
+                )}
+              </div>
+            </section>
+          )}
+
+          <footer className="dashboard-footer">
+            Offboarding Gatekeeper · Secure workflow management
+          </footer>
+        </div>
+      </main>
+    </div>
+  )
+}
+
+export default Dashboard
+
+

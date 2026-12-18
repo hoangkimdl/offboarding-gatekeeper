@@ -5,6 +5,25 @@ Description: >
   Offboarding Gatekeeper Lite - Serverless Employee
   Offboarding Workflow and Compliance Tracking System.
 
+Parameters:
+  ExistingTableName:
+    Type: String
+    Default: offboarding-gatekeeper-dev
+    Description: Name of the existing DynamoDB workflow table.
+
+  DeployCoreResources:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "false"
+      - "true"
+    Description: Enable only when intentionally deploying the original core resources.
+
+Conditions:
+  CreateCoreResources: !Equals
+    - !Ref DeployCoreResources
+    - "true"
+
 Globals:
   Function:
     Runtime: python3.12
@@ -12,9 +31,6 @@ Globals:
       - x86_64
     Timeout: 15
     MemorySize: 256
-    Environment:
-      Variables:
-        TABLE_NAME: !Ref OffboardingWorkflowTable
 
 Resources:
 
@@ -24,6 +40,7 @@ Resources:
 
   OffboardingWorkflowTable:
     Type: AWS::DynamoDB::Table
+    Condition: CreateCoreResources
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
@@ -64,6 +81,7 @@ Resources:
 
   OffboardingUserPool:
     Type: AWS::Cognito::UserPool
+    Condition: CreateCoreResources
     Properties:
       UserPoolName: !Sub "${AWS::StackName}-users"
 
@@ -90,6 +108,7 @@ Resources:
 
   OffboardingUserPoolClient:
     Type: AWS::Cognito::UserPoolClient
+    Condition: CreateCoreResources
     Properties:
       ClientName: !Sub "${AWS::StackName}-web-client"
       UserPoolId: !Ref OffboardingUserPool
@@ -110,6 +129,7 @@ Resources:
 
   OffboardingHRGroup:
     Type: AWS::Cognito::UserPoolGroup
+    Condition: CreateCoreResources
     Properties:
       GroupName: hr
       Description: Human Resources users.
@@ -117,6 +137,7 @@ Resources:
 
   OffboardingITGroup:
     Type: AWS::Cognito::UserPoolGroup
+    Condition: CreateCoreResources
     Properties:
       GroupName: it
       Description: Information Technology users.
@@ -124,6 +145,7 @@ Resources:
 
   OffboardingFinanceGroup:
     Type: AWS::Cognito::UserPoolGroup
+    Condition: CreateCoreResources
     Properties:
       GroupName: finance
       Description: Finance users.
@@ -135,6 +157,7 @@ Resources:
 
   OffboardingHttpApi:
     Type: AWS::Serverless::HttpApi
+    Condition: CreateCoreResources
     Properties:
       StageName: dev
 
@@ -167,13 +190,15 @@ Resources:
   # --------------------------------------------------
 
   OffboardingApiAccessLogGroup:
-      Type: AWS::Logs::LogGroup
-      Properties:
-        LogGroupName: !Sub "/aws/apigateway/${AWS::StackName}-access"
-        RetentionInDays: 14
+    Type: AWS::Logs::LogGroup
+    Condition: CreateCoreResources
+    Properties:
+      LogGroupName: !Sub "/aws/apigateway/${AWS::StackName}-access"
+      RetentionInDays: 14
 
   OffboardingApiLogGroup:
     Type: AWS::Logs::LogGroup
+    Condition: CreateCoreResources
     Properties:
       LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-api"
       RetentionInDays: 14
@@ -184,6 +209,7 @@ Resources:
 
   OffboardingApiFunction:
     Type: AWS::Serverless::Function
+    Condition: CreateCoreResources
 
     DependsOn:
       - OffboardingApiLogGroup
@@ -194,19 +220,54 @@ Resources:
 
       CodeUri: .
       Handler: src.api.app.lambda_handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref OffboardingWorkflowTable
 
+      
       Policies:
         - Statement:
-            - Effect: Allow
+            - Sid: ReadWorkflowTableItems
+              Effect: Allow
               Action:
                 - dynamodb:GetItem
+              Resource:
+                - !GetAtt OffboardingWorkflowTable.Arn
+
+            - Sid: QueryWorkflowTableAndIndexes
+              Effect: Allow
+              Action:
                 - dynamodb:Query
-                - dynamodb:TransactWriteItems
               Resource:
                 - !GetAtt OffboardingWorkflowTable.Arn
                 - !Sub "${OffboardingWorkflowTable.Arn}/index/*"
 
+            - Sid: ScanWorkflowTable
+              Effect: Allow
+              Action:
+                - dynamodb:Scan
+              Resource:
+                - !GetAtt OffboardingWorkflowTable.Arn
+
+            - Sid: WriteWorkflowTransactions
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+              Resource:
+                - !GetAtt OffboardingWorkflowTable.Arn
+
+
       Events:
+
+        ListDepartures:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OffboardingHttpApi
+            Path: /departures
+            Method: GET
+            PayloadFormatVersion: "2.0"
 
         CreateDeparture:
           Type: HttpApi
@@ -240,24 +301,165 @@ Resources:
             Method: POST
             PayloadFormatVersion: "2.0"
 
+ # --------------------------------------------------
+  # 8. SNS Task Notification Topic
+  # --------------------------------------------------
+
+  SweeperNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-task-notifications"
+      DisplayName: Offboarding Gatekeeper Task Notifications
+
+
+  # --------------------------------------------------
+  # 9. Sweeper Lambda and CloudWatch Log Group
+  # --------------------------------------------------
+
+  SweeperLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-worker"
+      RetentionInDays: 14
+
+  SweeperFunction:
+    Type: AWS::Serverless::Function
+    DependsOn:
+      - SweeperLogGroup
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-worker"
+      Description: Checks open offboarding tasks and sends reminder notifications.
+
+      CodeUri: .
+      Handler: src.sweeper.app.lambda_handler
+
+      Timeout: 60
+      MemorySize: 256
+
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref ExistingTableName
+          SNS_TOPIC_ARN: !Ref SweeperNotificationTopic
+          DUE_INDEX_NAME: OpenTasksDueIndex
+
+      Policies:
+        - Statement:
+            - Sid: QueryOpenTasksDueIndex
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ExistingTableName}/index/OpenTasksDueIndex"
+
+            - Sid: ReadWorkflowItems
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource:
+                - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ExistingTableName}"
+
+            - Sid: UpdateTasksAndWriteAudit
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+                - dynamodb:PutItem
+              Resource:
+                - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ExistingTableName}"
+
+            - Sid: PublishTaskNotifications
+              Effect: Allow
+              Action:
+                - sns:Publish
+              Resource:
+                - !Ref SweeperNotificationTopic
+
+            - Sid: WriteSweeperLogs
+              Effect: Allow
+              Action:
+                - logs:CreateLogStream
+                - logs:PutLogEvents
+              Resource:
+                - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-worker:*"
+
+
+  # --------------------------------------------------
+  # 10. EventBridge Scheduler Execution Role
+  # --------------------------------------------------
+
+  SweeperSchedulerInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/default"
+
+      Policies:
+        - PolicyName: InvokeSweeperLambda
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !GetAtt SweeperFunction.Arn
+
+  # --------------------------------------------------
+  # 11. EventBridge Scheduler
+  # --------------------------------------------------
+
+  SweeperSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "${AWS::StackName}-hourly"
+      Description: Runs Offboarding Gatekeeper Sweeper every hour.
+      GroupName: default
+      State: DISABLED
+      ScheduleExpression: rate(1 hour)
+
+      FlexibleTimeWindow:
+        Mode: "OFF"
+
+      Target:
+        Arn: !GetAtt SweeperFunction.Arn
+        RoleArn: !GetAtt SweeperSchedulerInvokeRole.Arn
+        Input: "{}"
+
+        RetryPolicy:
+          MaximumEventAgeInSeconds: 3600
+          MaximumRetryAttempts: 2
+
+
 # --------------------------------------------------
-# 8. Stack Outputs
+# 12. Stack Outputs
 # --------------------------------------------------
 
 Outputs:
 
   ApiEndpoint:
+    Condition: CreateCoreResources
     Description: API Gateway HTTP API endpoint.
     Value: !Sub "https://${OffboardingHttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/dev"
 
   DynamoDBTableName:
+    Condition: CreateCoreResources
     Description: DynamoDB workflow table name.
     Value: !Ref OffboardingWorkflowTable
 
   CognitoUserPoolId:
+    Condition: CreateCoreResources
     Description: Cognito User Pool ID.
     Value: !Ref OffboardingUserPool
 
   CognitoUserPoolClientId:
+    Condition: CreateCoreResources
     Description: Cognito User Pool Client ID.
     Value: !Ref OffboardingUserPoolClient
